@@ -1,0 +1,750 @@
+"""Eğitim altyapısı: konfigürasyon, ölçekli crop dataset'i, sampler ve eğitim döngüsü.
+
+Davranış, image_scale=1.0 için 12. notebook'taki GroupNorm U-Net eğitimiyle aynıdır:
+- sabit ızgara crop'ları (augmentation yok),
+- görüntü sırası her epoch karıştırılır; aynı görüntünün crop'ları art arda gelir,
+- Adam, ReduceLROnPlateau (validation mIoU'yu maksimize eder), fp16 AMP + GradScaler,
+- 0.5 CE + 0.5 Dice (losses.py), ID 0 ignore,
+- en iyi checkpoint: validation mIoU'da kesin artış (12. notebook'taki kural),
+- early stopping: art arda `early_stopping_patience` epoch iyileşme yoksa.
+
+Farklar (kasıtlı ve belgelenmiş):
+- Validation, orijinal çözünürlüklü maskelerle ve konfigürasyondaki çıkarım
+  yöntemiyle (sliding window) yapılır. Validation loss hesaplanmaz; model seçimi
+  zaten mIoU iledir.
+- image_scale < 1 ise görüntü ve maske eğitimden önce küçültülür (half-resolution).
+
+Sanal epoch (adım eşleştirme):
+- Bir "epoch", veri üzerinden `passes_per_epoch` geçişten oluşur. Half-resolution'da
+  1 geçiş = 3.580 adım, 4 geçiş = 14.320 adım = baseline'ın bir epoch'u.
+- Her geçişte her crop tam bir kez görülür; her geçiş farklı bir sampler tohumu kullanır
+  (global geçiş indeksi). Sanal epoch başına her crop tam `passes_per_epoch` kez görülür.
+- Validation, ReduceLROnPlateau ve early stopping yalnızca sanal epoch sonunda çalışır.
+- passes_per_epoch=1 iken sampler tohumları 12. notebook ile aynıdır (seed + epoch).
+"""
+
+import json
+import os
+import random
+import time
+from collections import OrderedDict
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+from torch.utils.data import DataLoader, Dataset, Sampler
+
+from . import config
+from .data import (
+    assert_not_test_split,
+    image_to_tensor,
+    mask_to_tensor,
+    resize_image,
+    resize_mask,
+    scaled_size,
+)
+from .evaluation import evaluate_method, save_evaluation
+from .inference import InferenceMethod
+from .losses import combined_loss
+from .model import GroupNormUNet
+
+_AMP_DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16, "none": None}
+
+
+# ---------------------------------------------------------------------------
+# Konfigürasyon
+# ---------------------------------------------------------------------------
+
+@dataclass
+class TrainingConfig:
+    """Bir eğitim deneyinin tüm ayarları (JSON'dan okunur, checkpoint'e kaydedilir)."""
+
+    experiment_name: str
+    checkpoint_dir: str
+    output_dir: str
+    image_scale: float = 1.0
+    crop_size: int = config.CROP_SIZE
+    batch_size: int = 1
+    max_epochs: int = 100
+    # Sanal epoch: veri üzerinden kaç geçiş bir epoch sayılır (1 = klasik epoch).
+    passes_per_epoch: int = 1
+    # Sanal epoch başına beklenen optimizer adımı (0 = kontrol yok). Uyuşmazsa eğitim durur.
+    expected_steps_per_epoch: int = 0
+    learning_rate: float = 1e-4
+    weight_decay: float = 1e-5
+    ce_weight: float = 0.5
+    dice_weight: float = 0.5
+    scheduler_factor: float = 0.5
+    scheduler_patience: int = 5
+    min_lr: float = 1e-6
+    early_stopping_patience: int = 15
+    seed: int = config.SEED
+    num_workers: int = 0
+    cache_images: int = 2
+    amp_dtype: str = "float16"
+    train_split: str = "train"
+    validation_split: str = "validation"
+    # Bu altyapıda uygulanmayan seçenekler; True verilirse konfigürasyon reddedilir.
+    augmentation: bool = False
+    class_weights: bool = False
+    pretrained: bool = False
+    log_every: int = 1000
+    validation_method: dict = field(default_factory=dict)
+    notes: str = ""
+
+    # --- yollar -----------------------------------------------------------
+    @staticmethod
+    def _resolve(path):
+        path = Path(path)
+        return path if path.is_absolute() else (config.PROJECT_ROOT / path)
+
+    @property
+    def checkpoint_path(self):
+        return self._resolve(self.checkpoint_dir).resolve()
+
+    @property
+    def output_path(self):
+        return self._resolve(self.output_dir).resolve()
+
+    @property
+    def best_checkpoint_file(self):
+        return self.checkpoint_path / "best_model.pth"
+
+    @property
+    def latest_checkpoint_file(self):
+        return self.checkpoint_path / "latest_model.pth"
+
+    @property
+    def history_file(self):
+        return self.output_path / "training_history.csv"
+
+    # --- türetilmiş nesneler ---------------------------------------------
+    @property
+    def torch_amp_dtype(self):
+        return _AMP_DTYPES[self.amp_dtype]
+
+    def build_validation_method(self):
+        return InferenceMethod(**self.validation_method)
+
+    # --- doğrulama --------------------------------------------------------
+    def validate(self):
+        """Deney disiplinini bozacak ayarları reddeder."""
+        if self.train_split != "train":
+            raise ValueError(f"train_split yalnızca 'train' olabilir: {self.train_split}")
+        if self.validation_split != "validation":
+            raise ValueError(f"validation_split yalnızca 'validation' olabilir: {self.validation_split}")
+        if not self.image_scale > 0:
+            raise ValueError("image_scale pozitif olmalı.")
+        if self.crop_size % config.SIZE_DIVISOR:
+            raise ValueError(f"crop_size {config.SIZE_DIVISOR}'nın katı olmalı.")
+        if self.amp_dtype not in _AMP_DTYPES:
+            raise ValueError(f"amp_dtype şunlardan biri olmalı: {sorted(_AMP_DTYPES)}")
+        if int(self.passes_per_epoch) < 1:
+            raise ValueError("passes_per_epoch en az 1 olmalı.")
+        if int(self.expected_steps_per_epoch) < 0:
+            raise ValueError("expected_steps_per_epoch negatif olamaz.")
+        for flag in ("augmentation", "class_weights", "pretrained"):
+            if getattr(self, flag):
+                raise NotImplementedError(f"{flag}=True bu eğitim altyapısında desteklenmiyor.")
+        if not self.validation_method:
+            raise ValueError("validation_method tanımlanmalı.")
+        method = self.build_validation_method()
+        if method.mode != "sliding":
+            raise ValueError("Model seçimi yalnızca sliding-window validation mIoU ile yapılır "
+                             f"(validation_method.mode='{method.mode}').")
+        if abs(method.input_scale - self.image_scale) > 1e-12:
+            raise ValueError("Validation input_scale ile eğitim image_scale aynı olmalı "
+                             f"({method.input_scale} != {self.image_scale}).")
+
+        for path in (self.checkpoint_path, self.output_path):
+            for protected in config.PROTECTED_DIRS:
+                protected = protected.resolve()
+                if path == protected or protected in path.parents:
+                    raise PermissionError(f"Korunan klasöre yazılamaz: {path} ({protected})")
+        if self.checkpoint_path == self.output_path:
+            raise ValueError("checkpoint_dir ve output_dir farklı klasörler olmalı.")
+        return self
+
+    # --- okuma / yazma ----------------------------------------------------
+    @classmethod
+    def from_json(cls, path):
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        known = set(cls.__dataclass_fields__)
+        unknown = set(data) - known
+        if unknown:
+            raise ValueError(f"Konfigürasyonda bilinmeyen alanlar: {sorted(unknown)}")
+        return cls(**data).validate()
+
+    def to_dict(self):
+        return asdict(self)
+
+    def save_json(self, path):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.to_dict(), f, indent=2, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# Dataset ve sampler
+# ---------------------------------------------------------------------------
+
+def crop_boxes(image_size, crop_size):
+    """(genişlik, yükseklik) boyutundaki görüntü için örtüşmesiz crop kutuları.
+
+    Sıra: satır satır, soldan sağa (12. notebook'taki crop indeksleriyle aynı).
+    Boyut crop'a tam bölünmüyorsa hata verir; böylece her piksel tam bir kez kapsanır.
+    """
+    width, height = image_size
+    if width % crop_size or height % crop_size:
+        raise ValueError(f"Görüntü {image_size} crop boyutuna ({crop_size}) tam bölünmüyor.")
+    return [
+        (left, top, left + crop_size, top + crop_size)
+        for top in range(0, height, crop_size)
+        for left in range(0, width, crop_size)
+    ]
+
+
+class ScaledCropDataset(Dataset):
+    """Görüntüyü `image_scale` ile yeniden boyutlandırıp sabit ızgara crop'ları üretir.
+
+    - Görüntü: bilinear (data.resize_image), maske: nearest-neighbor (data.resize_mask).
+    - Maske önce ham fine ID'lerle küçültülür, sonra LUT ile 0..39'a dönüştürülür.
+    - image_scale=1.0: 12. notebook'taki ReefSegCropDataset ile aynı (8 crop/görüntü).
+    - image_scale=0.5: 1024x2048 -> 512x1024, 2 crop/görüntü.
+    - Augmentation yoktur.
+    """
+
+    def __init__(self, hf_split, mapping, crop_size=config.CROP_SIZE, image_scale=1.0, cache_images=2):
+        self.hf_split = hf_split
+        self.mapping = mapping
+        self.crop_size = int(crop_size)
+        self.image_scale = float(image_scale)
+        self.cache_images = int(cache_images)
+        self.image_cache = OrderedDict()
+
+        first = hf_split[0]
+        self.original_size = first["image"].size  # (genişlik, yükseklik)
+        self.scaled_size = scaled_size(self.original_size, self.image_scale)
+        self.boxes = crop_boxes(self.scaled_size, self.crop_size)
+        self.crops_per_image = len(self.boxes)
+
+    def __len__(self):
+        return len(self.hf_split) * self.crops_per_image
+
+    def load_scaled_pair(self, image_index):
+        """Ölçeklenmiş (PIL görüntü, PIL ham maske) çiftini döndürür (küçük LRU önbellekli)."""
+        if image_index in self.image_cache:
+            self.image_cache.move_to_end(image_index)
+            return self.image_cache[image_index]
+
+        sample = self.hf_split[int(image_index)]
+        image = sample["image"].convert("RGB")
+        mask = sample["label"]
+        if image.size != self.original_size or mask.size != self.original_size:
+            raise ValueError(f"Görüntü {image_index} boyutu beklenenden farklı: {image.size}, {mask.size}")
+        if self.image_scale != 1.0:
+            image = resize_image(image, self.scaled_size)
+            mask = resize_mask(mask, self.scaled_size)
+
+        self.image_cache[image_index] = (image, mask)
+        while len(self.image_cache) > self.cache_images:
+            self.image_cache.popitem(last=False)
+        return image, mask
+
+    def __getitem__(self, idx):
+        image_index, crop_index = divmod(int(idx), self.crops_per_image)
+        box = self.boxes[crop_index]
+        image, mask = self.load_scaled_pair(image_index)
+        return image_to_tensor(image.crop(box)), mask_to_tensor(mask.crop(box), self.mapping)
+
+
+class ImageGroupedCropSampler(Sampler):
+    """Görüntü sırasını her epoch karıştırır; aynı görüntünün crop'larını art arda verir.
+
+    12. notebook'taki sampler ile aynı: rng = random.Random(seed + epoch).
+    """
+
+    def __init__(self, dataset_size, crops_per_image, seed=config.SEED):
+        self.dataset_size = int(dataset_size)
+        self.crops_per_image = int(crops_per_image)
+        self.num_images = self.dataset_size // self.crops_per_image
+        self.seed = int(seed)
+        self.epoch = 0
+
+    def set_epoch(self, epoch):
+        self.epoch = int(epoch)
+
+    def __iter__(self):
+        rng = random.Random(self.seed + self.epoch)
+        image_indices = list(range(self.num_images))
+        rng.shuffle(image_indices)
+        for image_index in image_indices:
+            crop_indices = list(range(self.crops_per_image))
+            rng.shuffle(crop_indices)
+            for crop_index in crop_indices:
+                yield image_index * self.crops_per_image + crop_index
+
+    def __len__(self):
+        return self.dataset_size
+
+
+def global_pass_index(epoch, pass_index, passes_per_epoch):
+    """Sanal epoch (1'den başlar) ve geçiş (0'dan başlar) için sampler'a verilecek tohum ofseti.
+
+    Her (epoch, geçiş) çifti farklı bir değer üretir: 1, 2, 3, ...
+    passes_per_epoch=1 iken sonuç `epoch` olur; 12. notebook'taki set_epoch(epoch) ile aynı.
+    """
+    if not 0 <= pass_index < passes_per_epoch:
+        raise ValueError(f"Geçiş indeksi 0..{passes_per_epoch - 1} aralığında olmalı: {pass_index}")
+    return (int(epoch) - 1) * int(passes_per_epoch) + int(pass_index) + 1
+
+
+def virtual_epoch_indices(sampler, epoch, passes_per_epoch):
+    """Bir sanal epoch'ta sampler'ın vereceği crop indekslerinin tam listesi (geçiş geçiş).
+
+    Eğitim döngüsüyle aynı tohum kuralını kullanır; testler ve denetim için.
+    """
+    passes = []
+    for pass_index in range(passes_per_epoch):
+        sampler.set_epoch(global_pass_index(epoch, pass_index, passes_per_epoch))
+        passes.append(list(sampler))
+    return passes
+
+
+def steps_per_virtual_epoch(loader, passes_per_epoch):
+    """Sanal epoch başına optimizer adımı = geçiş başına batch sayısı × geçiş sayısı."""
+    return len(loader) * int(passes_per_epoch)
+
+
+def check_steps_per_epoch(cfg, loader):
+    """Konfigürasyondaki beklenen adım sayısını eğitim başlamadan doğrular."""
+    planned = steps_per_virtual_epoch(loader, cfg.passes_per_epoch)
+    expected = int(cfg.expected_steps_per_epoch)
+    if expected and planned != expected:
+        raise ValueError(f"Sanal epoch adımı beklenenden farklı: {planned} != {expected} "
+                         f"({len(loader)} batch × {cfg.passes_per_epoch} geçiş).")
+    return planned
+
+
+def build_train_loader(cfg, train_hf, mapping, pin_memory=False):
+    """Eğitim dataset'i, sampler ve DataLoader'ı oluşturur."""
+    assert_not_test_split(train_hf, role="eğitim")
+    dataset = ScaledCropDataset(train_hf, mapping, cfg.crop_size, cfg.image_scale, cfg.cache_images)
+    sampler = ImageGroupedCropSampler(len(dataset), dataset.crops_per_image, seed=cfg.seed)
+    loader = DataLoader(dataset, batch_size=cfg.batch_size, sampler=sampler,
+                        num_workers=cfg.num_workers, pin_memory=pin_memory)
+    return dataset, sampler, loader
+
+
+# ---------------------------------------------------------------------------
+# Yardımcılar
+# ---------------------------------------------------------------------------
+
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def atomic_torch_save(state, path):
+    """Önce geçici dosyaya yazar, sonra yerine taşır (yarım kalan dosya oluşmaz)."""
+    path = Path(path)
+    tmp_path = path.with_name(path.name + ".tmp")
+    torch.save(state, tmp_path)
+    os.replace(tmp_path, path)
+
+
+def capture_rng_state(include_cuda=False):
+    """Python, NumPy, PyTorch CPU (ve istenirse CUDA) RNG durumlarını kaydeder.
+
+    include_cuda yalnızca eğitim CUDA üzerinde çalışırken True olmalıdır; aksi hâlde
+    CUDA gereksiz yere başlatılmaz.
+    """
+    state = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+    }
+    if include_cuda:
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def restore_rng_state(state):
+    """capture_rng_state çıktısını geri yükler.
+
+    Checkpoint map_location ile GPU'ya yüklenmiş olsa bile RNG tensörleri CPU'ya taşınır;
+    torch.set_rng_state yalnızca CPU ByteTensor kabul eder.
+    """
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"].cpu())
+    if "cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all([s.cpu() for s in state["cuda"]])
+
+
+# Resume sırasında değişmesi deneyin anlamını bozacak konfigürasyon alanları
+_RESUME_IGNORED_FIELDS = {"notes", "log_every", "num_workers", "cache_images"}
+
+
+def build_checkpoint_state(model, optimizer, scheduler, scaler, cfg, method, progress, include_cuda_rng=False):
+    """Checkpoint sözlüğü: model, optimizer, scheduler, scaler, ilerleme, RNG ve sampler durumu."""
+    return {
+        "epoch": progress["epoch"],
+        "data_steps": progress["data_steps"],
+        "optimizer_steps": progress["optimizer_steps"],
+        "amp_skipped_steps": progress["amp_skipped_steps"],
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict(),
+        "scaler_state_dict": scaler.state_dict(),
+        "best_miou": progress["best_miou"],
+        "best_epoch": progress["best_epoch"],
+        "patience_counter": progress["patience_counter"],
+        "history": progress["history"],
+        "rng_state": capture_rng_state(include_cuda=include_cuda_rng),
+        "sampler_state": {
+            "seed": cfg.seed,
+            "passes_per_epoch": cfg.passes_per_epoch,
+            "next_global_pass": global_pass_index(progress["epoch"] + 1, 0, cfg.passes_per_epoch),
+        },
+        "config": cfg.to_dict(),
+        "validation_method": method.to_dict(),
+        "selection_metric": "validation sliding-window mIoU",
+        "torch_version": torch.__version__,
+        "test_used": False,
+    }
+
+
+def restore_checkpoint_state(state, model, optimizer, scheduler, scaler, cfg):
+    """build_checkpoint_state çıktısını geri yükler ve ilerleme sözlüğünü döndürür.
+
+    Konfigürasyon (ölçek, LR, patience vb.) veya sampler ayarı değişmişse hata verir;
+    yarım kalan bir deney farklı ayarlarla sessizce sürdürülemez.
+    """
+    saved_cfg = {k: v for k, v in state["config"].items() if k not in _RESUME_IGNORED_FIELDS}
+    current_cfg = {k: v for k, v in cfg.to_dict().items() if k not in _RESUME_IGNORED_FIELDS}
+    differing = sorted(k for k in set(saved_cfg) | set(current_cfg) if saved_cfg.get(k) != current_cfg.get(k))
+    if differing:
+        raise ValueError(f"Checkpoint farklı bir konfigürasyonla üretilmiş: {differing}")
+
+    sampler_state = state["sampler_state"]
+    if sampler_state["seed"] != cfg.seed or sampler_state["passes_per_epoch"] != cfg.passes_per_epoch:
+        raise ValueError("Sampler ayarları checkpoint ile uyuşmuyor.")
+    expected_next = global_pass_index(int(state["epoch"]) + 1, 0, cfg.passes_per_epoch)
+    if sampler_state["next_global_pass"] != expected_next:
+        raise ValueError("Checkpoint'teki sampler konumu epoch ile tutarsız.")
+
+    model.load_state_dict(state["model_state_dict"])
+    optimizer.load_state_dict(state["optimizer_state_dict"])
+    scheduler.load_state_dict(state["scheduler_state_dict"])
+    scaler.load_state_dict(state["scaler_state_dict"])
+    restore_rng_state(state["rng_state"])
+
+    if optimizer_update_count(optimizer) != int(state["optimizer_steps"]):
+        raise ValueError("Checkpoint'teki optimizer_steps, optimizer durumundaki adım sayacıyla uyuşmuyor.")
+
+    return {
+        "epoch": int(state["epoch"]),
+        "data_steps": int(state["data_steps"]),
+        "optimizer_steps": int(state["optimizer_steps"]),
+        "amp_skipped_steps": int(state["amp_skipped_steps"]),
+        "best_miou": float(state["best_miou"]),
+        "best_epoch": int(state["best_epoch"]),
+        "patience_counter": int(state["patience_counter"]),
+        "history": list(state.get("history", [])),
+    }
+
+
+def per_class_table(metrics, class_names):
+    num_classes = len(metrics["iou"])
+    return pd.DataFrame({
+        "class_id": np.arange(1, num_classes + 1),
+        "class_name": [class_names[i] for i in range(1, num_classes + 1)],
+        "gt_pixels": metrics["gt_pixels"].astype(np.int64),
+        "pred_pixels": metrics["pred_pixels"].astype(np.int64),
+        "IoU": metrics["iou"],
+        "Dice": metrics["dice"],
+    })
+
+
+def _autocast(device, amp_dtype):
+    enabled = amp_dtype is not None and device.type == "cuda"
+    return torch.autocast(device_type=device.type, dtype=amp_dtype or torch.float16, enabled=enabled)
+
+
+# ---------------------------------------------------------------------------
+# Eğitim ve validation adımları
+# ---------------------------------------------------------------------------
+
+def optimizer_update_count(optimizer):
+    """Optimizer'ın gerçekten uyguladığı güncelleme sayısı (Adam'ın iç `step` sayacı).
+
+    GradScaler inf/NaN nedeniyle optimizer.step'i atladığında bu sayaç artmaz; bu yüzden
+    yalnızca başarılı güncellemeleri sayar. Tüm parametreler her adımda birlikte
+    güncellendiğinden ilk parametrenin sayacı yeterlidir. İlk başarılı adımdan önce 0'dır.
+    """
+    first_param = optimizer.param_groups[0]["params"][0]
+    step = optimizer.state.get(first_param, {}).get("step", 0)
+    return int(step.item()) if torch.is_tensor(step) else int(step)
+
+
+def verify_pass_order(sampler):
+    """Geçişin sırası her crop'u tam bir kez içermeli (ucuz: yalnızca indeks listesi)."""
+    order = list(sampler)
+    if len(order) != len(sampler) or sorted(order) != list(range(len(sampler))):
+        raise RuntimeError("Sampler geçişi her crop'u tam bir kez içermiyor.")
+    return order
+
+
+def train_one_epoch(model, loader, sampler, optimizer, scaler, cfg, device, epoch):
+    """Bir sanal epoch eğitim: `passes_per_epoch` veri geçişi, her geçiş farklı sampler tohumu.
+
+    Sayaçlar:
+    - `epoch_steps`: işlenen batch (veri adımı) sayısı. Her crop geçiş başına tam 1 kez
+      görüldüğü için sabittir ve `expected_steps_per_epoch` (14.320) ile birebir eşleşmelidir.
+    - `optimizer_updates`: yalnızca başarılı optimizer güncellemeleri, Adam'ın iç sayacından.
+    - `amp_skipped_steps`: fp16 GradScaler'ın inf/NaN nedeniyle atladığı adımlar.
+    Sanal epoch sonunda `optimizer_updates + amp_skipped_steps == epoch_steps` doğrulanır.
+    """
+    model.train()
+    amp_dtype = cfg.torch_amp_dtype
+    passes = int(cfg.passes_per_epoch)
+    expected_steps = steps_per_virtual_epoch(loader, passes)
+
+    loss_sum = ce_sum = dice_sum = 0.0
+    step_count = 0
+    skipped_steps = 0
+    pass_steps = []
+    updates_before = optimizer_update_count(optimizer)
+    start = time.time()
+
+    for pass_index in range(passes):
+        sampler.set_epoch(global_pass_index(epoch, pass_index, passes))
+        verify_pass_order(sampler)
+        steps_in_pass = 0
+
+        for images, masks in loader:
+            images = images.to(device, non_blocking=True)
+            masks = masks.to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+
+            with _autocast(device, amp_dtype):
+                logits = model(images)
+            loss, ce, dice = combined_loss(logits, masks, cfg.ce_weight, cfg.dice_weight)
+
+            scale_before = scaler.get_scale() if scaler.is_enabled() else None
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            if scale_before is not None and scaler.get_scale() < scale_before:
+                skipped_steps += 1  # GradScaler inf/NaN gördü: ölçeği düşürdü, optimizer.step atlandı
+
+            loss_sum += float(loss.detach().item())
+            ce_sum += float(ce.item())
+            dice_sum += float(dice.item())
+            step_count += 1
+            steps_in_pass += 1
+
+            if cfg.log_every and step_count % cfg.log_every == 0:
+                print(f"  Adım {step_count:,}/{expected_steps:,} (geçiş {pass_index + 1}/{passes}) "
+                      f"| loss {loss.item():.4f}")
+
+        if steps_in_pass != len(loader):
+            raise RuntimeError(f"Sanal epoch {epoch}, geçiş {pass_index + 1}: {steps_in_pass} batch, "
+                               f"{len(loader)} bekleniyordu.")
+        pass_steps.append(steps_in_pass)
+
+    if step_count != expected_steps:
+        raise RuntimeError(f"Sanal epoch {epoch}: {step_count} veri adımı, {expected_steps} bekleniyordu.")
+    if cfg.expected_steps_per_epoch and step_count != int(cfg.expected_steps_per_epoch):
+        raise RuntimeError(f"Sanal epoch {epoch}: {step_count} != expected_steps_per_epoch "
+                           f"{cfg.expected_steps_per_epoch}.")
+
+    updates = optimizer_update_count(optimizer) - updates_before
+    if updates + skipped_steps != step_count:
+        raise RuntimeError(f"Sanal epoch {epoch}: başarılı güncelleme ({updates}) + AMP atlanan "
+                           f"({skipped_steps}) != veri adımı ({step_count}).")
+    if updates == 0:
+        raise RuntimeError(f"Sanal epoch {epoch}: hiçbir optimizer güncellemesi başarılı olmadı (inf/NaN).")
+    if skipped_steps:
+        print(f"  Uyarı: AMP {skipped_steps} adımı inf/NaN nedeniyle atladı "
+              f"({updates:,} başarılı güncelleme / {step_count:,} veri adımı).")
+
+    return {
+        "train_loss": loss_sum / max(step_count, 1),
+        "train_ce": ce_sum / max(step_count, 1),
+        "train_dice": dice_sum / max(step_count, 1),
+        "train_minutes": (time.time() - start) / 60.0,
+        "epoch_steps": step_count,
+        "optimizer_updates": updates,
+        "passes": passes,
+        "steps_per_pass": "/".join(str(s) for s in pass_steps),
+        "amp_skipped_steps": skipped_steps,
+    }
+
+
+def validate(model, val_hf, mapping, method, device, amp_dtype):
+    """Orijinal çözünürlüklü maskelerle validation (evaluation.evaluate_method)."""
+    assert_not_test_split(val_hf, role="validation")
+    result = evaluate_method(model, val_hf, mapping, method, device, amp_dtype, progress_every=0)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Ana eğitim fonksiyonu
+# ---------------------------------------------------------------------------
+
+def run_training(cfg, train_hf, val_hf, mapping, device, resume=False, model=None):
+    """Konfigürasyondaki deneyi eğitir. Notebook'ta yalnızca açık onayla çağrılmalıdır.
+
+    - resume=False iken hedef klasörde checkpoint varsa hata verir (üzerine yazmaz).
+    - resume=True iken latest checkpoint'ten tüm durumu geri yükler: model, optimizer,
+      scheduler, GradScaler, early stopping sayacı, en iyi mIoU, kümülatif adım sayısı,
+      RNG durumları ve sampler konumu. Checkpoint'ler sanal epoch sonunda yazıldığı için
+      yarıda kesilen bir sanal epoch baştan (aynı sampler sırasıyla) tekrarlanır.
+    - En iyi checkpoint yalnızca validation sliding-window mIoU'daki kesin artışla seçilir.
+    """
+    cfg.validate()
+    device = torch.device(device)
+    assert_not_test_split(train_hf, role="eğitim")
+    assert_not_test_split(val_hf, role="validation")
+    method = cfg.build_validation_method()
+    amp_dtype = cfg.torch_amp_dtype
+
+    cfg.checkpoint_path.mkdir(parents=True, exist_ok=True)
+    cfg.output_path.mkdir(parents=True, exist_ok=True)
+    existing = [p for p in (cfg.best_checkpoint_file, cfg.latest_checkpoint_file) if p.exists()]
+    if existing and not resume:
+        raise FileExistsError(f"Hedef klasörde checkpoint var: {existing}. "
+                              "Devam etmek için resume=True kullan veya yeni bir klasör seç.")
+
+    set_seed(cfg.seed)
+    if model is None:
+        model = GroupNormUNet(num_classes=config.NUM_CLASSES)
+    model.to(device)
+
+    _, sampler, loader = build_train_loader(cfg, train_hf, mapping, pin_memory=device.type == "cuda")
+    planned_steps = check_steps_per_epoch(cfg, loader)
+    print(f"Sanal epoch: {cfg.passes_per_epoch} geçiş × {len(loader):,} adım = {planned_steps:,} optimizer adımı")
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode="max", factor=cfg.scheduler_factor, patience=cfg.scheduler_patience, min_lr=cfg.min_lr)
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
+    include_cuda_rng = device.type == "cuda"
+
+    progress = {"epoch": 0, "data_steps": 0, "optimizer_steps": 0, "amp_skipped_steps": 0,
+                "best_miou": -1.0, "best_epoch": 0, "patience_counter": 0, "history": []}
+
+    if resume:
+        if not cfg.latest_checkpoint_file.is_file():
+            raise FileNotFoundError(f"Resume checkpoint bulunamadı: {cfg.latest_checkpoint_file}")
+        state = torch.load(cfg.latest_checkpoint_file, map_location=device, weights_only=False)
+        progress = restore_checkpoint_state(state, model, optimizer, scheduler, scaler, cfg)
+        del state
+        if progress["patience_counter"] >= cfg.early_stopping_patience:
+            print("Checkpoint early stopping ile bitmiş bir eğitime ait; devam edilecek epoch yok.")
+        print(f"Resume: epoch {progress['epoch'] + 1}, veri adımı {progress['data_steps']:,}, "
+              f"başarılı güncelleme {progress['optimizer_steps']:,}, "
+              f"best mIoU {progress['best_miou']:.4f} (epoch {progress['best_epoch']}), "
+              f"early stop {progress['patience_counter']}/{cfg.early_stopping_patience}")
+
+    cfg.save_json(cfg.output_path / "config_used.json")
+    best_validation_dir = cfg.output_path / "best_validation"
+    history = progress["history"]
+
+    for epoch in range(progress["epoch"] + 1, cfg.max_epochs + 1):
+        if progress["patience_counter"] >= cfg.early_stopping_patience:
+            break
+        epoch_start = time.time()
+        print(f"\n{'=' * 18} Sanal epoch {epoch}/{cfg.max_epochs} {'=' * 18}")
+
+        train_metrics = train_one_epoch(model, loader, sampler, optimizer, scaler, cfg, device, epoch)
+        progress["data_steps"] += train_metrics["epoch_steps"]
+        progress["optimizer_steps"] += train_metrics["optimizer_updates"]
+        progress["amp_skipped_steps"] += train_metrics["amp_skipped_steps"]
+        if progress["data_steps"] != epoch * planned_steps:
+            raise RuntimeError(f"Kümülatif veri adımı tutarsız: {progress['data_steps']} != {epoch * planned_steps}")
+        if progress["optimizer_steps"] != optimizer_update_count(optimizer):
+            raise RuntimeError("Kümülatif optimizer_steps, Adam'ın iç sayacıyla uyuşmuyor.")
+        if progress["optimizer_steps"] + progress["amp_skipped_steps"] != progress["data_steps"]:
+            raise RuntimeError("optimizer_steps + amp_skipped_steps != data_steps")
+
+        # Model seçimi, LR planı ve early stopping: yalnızca sliding-window validation mIoU
+        result = validate(model, val_hf, mapping, method, device, amp_dtype)
+        metrics = result.metrics
+
+        scheduler.step(metrics["mIoU"])
+        current_lr = optimizer.param_groups[0]["lr"]
+
+        is_best = metrics["mIoU"] > progress["best_miou"]
+        if is_best:
+            progress.update(best_miou=metrics["mIoU"], best_epoch=epoch, patience_counter=0)
+        else:
+            progress["patience_counter"] += 1
+        progress["epoch"] = epoch
+        best_miou, best_epoch = progress["best_miou"], progress["best_epoch"]
+        patience_counter = progress["patience_counter"]
+
+        row = {
+            "epoch": epoch,
+            "data_steps": progress["data_steps"],                    # kümülatif işlenen batch
+            "optimizer_steps": progress["optimizer_steps"],          # kümülatif başarılı güncelleme
+            "total_amp_skipped_steps": progress["amp_skipped_steps"],
+            **train_metrics,
+            "mIoU": metrics["mIoU"],
+            "mean_dice": metrics["mean_dice"],
+            "pixel_accuracy": metrics["pixel_accuracy"],
+            "classes_in_metric": metrics["classes_in_metric"],
+            "valid_pixels": metrics["valid_pixels"],
+            "validation_minutes": result.total_seconds / 60.0,
+            "learning_rate": current_lr,
+            "best_miou": best_miou,
+            "best_epoch": best_epoch,
+            "early_stopping_counter": patience_counter,
+            "epoch_minutes": (time.time() - epoch_start) / 60.0,
+        }
+        history.append(row)
+        pd.DataFrame(history).to_csv(cfg.history_file, index=False)
+
+        state = build_checkpoint_state(model, optimizer, scheduler, scaler, cfg, method, progress,
+                                       include_cuda_rng=include_cuda_rng)
+        if is_best:
+            atomic_torch_save(state, cfg.best_checkpoint_file)
+            save_evaluation(result, best_validation_dir)
+            per_class_table(metrics, mapping.legacy_names).to_csv(
+                cfg.output_path / "best_per_class_metrics.csv", index=False)
+        atomic_torch_save(state, cfg.latest_checkpoint_file)
+
+        print(f"Train loss:      {train_metrics['train_loss']:.4f}")
+        print(f"Validation mIoU: {metrics['mIoU']:.4f} | Mean Dice {metrics['mean_dice']:.4f} "
+              f"| Pixel Acc {metrics['pixel_accuracy']:.4f} | sınıf {metrics['classes_in_metric']}")
+        print(f"Best mIoU:       {best_miou:.4f} (epoch {best_epoch}) | LR {current_lr:.7f} "
+              f"| early stop {patience_counter}/{cfg.early_stopping_patience}")
+        print(f"Adım:            {row['epoch_steps']:,} veri / {row['optimizer_updates']:,} güncelleme bu epoch "
+              f"| toplam {row['data_steps']:,} veri / {row['optimizer_steps']:,} güncelleme "
+              f"| AMP atlanan {row['amp_skipped_steps']} (toplam {row['total_amp_skipped_steps']})")
+        print(f"Epoch dakika:    {row['epoch_minutes']:.2f} (validation {row['validation_minutes']:.2f})")
+
+        if patience_counter >= cfg.early_stopping_patience:
+            print("Early stopping: validation mIoU iyileşmedi.")
+            break
+
+    return {
+        "best_miou": progress["best_miou"],
+        "best_epoch": progress["best_epoch"],
+        "data_steps": progress["data_steps"],
+        "optimizer_steps": progress["optimizer_steps"],
+        "amp_skipped_steps": progress["amp_skipped_steps"],
+        "epochs_completed": len(history),
+        "history_file": str(cfg.history_file),
+        "best_checkpoint": str(cfg.best_checkpoint_file),
+        "latest_checkpoint": str(cfg.latest_checkpoint_file),
+    }

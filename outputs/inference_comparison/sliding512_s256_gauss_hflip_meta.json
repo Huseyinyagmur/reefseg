@@ -1,0 +1,26 @@
+{
+  "method": {
+    "name": "sliding512_s256_gauss_hflip",
+    "mode": "sliding",
+    "hflip": true,
+    "tile_size": 512,
+    "window": 512,
+    "stride": 256,
+    "weighting": "gaussian",
+    "fallback_window": 512,
+    "fallback_stride": 256
+  },
+  "num_images": 170,
+  "total_seconds": 189.87824820005335,
+  "inference_seconds": 171.56411290122196,
+  "peak_memory_mb": 1005.62451171875,
+  "fallback_count": 0,
+  "amp_dtype": "float16",
+  "checkpoint_sha256": "7f733b4a86f341ce7b84585330084b48b71126a168af766f353586d2abb2aaf1",
+  "mIoU": 0.17560698838357558,
+  "mean_dice": 0.24706575667191885,
+  "pixel_accuracy": 0.6642571531582907,
+  "classes_in_metric": 37,
+  "valid_pixels": 309297014,
+  "test_used": false
+}

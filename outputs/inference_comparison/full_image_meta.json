@@ -1,0 +1,26 @@
+{
+  "method": {
+    "name": "full_image",
+    "mode": "full",
+    "hflip": false,
+    "tile_size": 512,
+    "window": 512,
+    "stride": 256,
+    "weighting": "gaussian",
+    "fallback_window": 512,
+    "fallback_stride": 256
+  },
+  "num_images": 170,
+  "total_seconds": 55.083194700069726,
+  "inference_seconds": 36.65222340030596,
+  "peak_memory_mb": 1973.6953125,
+  "fallback_count": 0,
+  "amp_dtype": "float16",
+  "checkpoint_sha256": "7f733b4a86f341ce7b84585330084b48b71126a168af766f353586d2abb2aaf1",
+  "mIoU": 0.14964465118722525,
+  "mean_dice": 0.21585470735890497,
+  "pixel_accuracy": 0.6241643865336508,
+  "classes_in_metric": 37,
+  "valid_pixels": 309297014,
+  "test_used": false
+}

@@ -1,0 +1,26 @@
+{
+  "method": {
+    "name": "tiles512",
+    "mode": "tiles",
+    "hflip": false,
+    "tile_size": 512,
+    "window": 512,
+    "stride": 256,
+    "weighting": "gaussian",
+    "fallback_window": 512,
+    "fallback_stride": 256
+  },
+  "num_images": 170,
+  "total_seconds": 54.65280029992573,
+  "inference_seconds": 30.594628802035004,
+  "peak_memory_mb": 619.6953125,
+  "fallback_count": 0,
+  "amp_dtype": "float16",
+  "checkpoint_sha256": "7f733b4a86f341ce7b84585330084b48b71126a168af766f353586d2abb2aaf1",
+  "mIoU": 0.16471062802105085,
+  "mean_dice": 0.23500612753244057,
+  "pixel_accuracy": 0.6497061332767992,
+  "classes_in_metric": 37,
+  "valid_pixels": 309297014,
+  "test_used": false
+}
