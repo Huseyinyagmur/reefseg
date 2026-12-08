@@ -576,7 +576,9 @@ def test_config_rejects_protected_dirs_and_unsupported_options():
     base = TrainingConfig.from_json(config.HALF_RESOLUTION_CONFIG_PATH).to_dict()
     _expect(PermissionError, lambda: TrainingConfig(**{**base, "checkpoint_dir": "checkpoints_groupnorm_full"}).validate())
     _expect(PermissionError, lambda: TrainingConfig(**{**base, "output_dir": "outputs/inference_comparison"}).validate())
-    _expect(NotImplementedError, lambda: TrainingConfig(**{**base, "augmentation": True}).validate())
+    # augmentation artık destekleniyor (15. deney); sınıf ağırlığı ve pretrained hâlâ reddedilir
+    _expect(NotImplementedError, lambda: TrainingConfig(**{**base, "class_weights": True}).validate())
+    _expect(NotImplementedError, lambda: TrainingConfig(**{**base, "pretrained": True}).validate())
     mismatch = {**base, "validation_method": {**base["validation_method"], "input_scale": 1.0}}
     _expect(ValueError, lambda: TrainingConfig(**mismatch).validate())
 
