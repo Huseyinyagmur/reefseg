@@ -60,7 +60,7 @@ from .data import (
 from .evaluation import evaluate_method, save_evaluation
 from .inference import InferenceMethod
 from .losses import combined_loss
-from .model import ASPP_PREFIX, ARCHITECTURES, build_model, split_new_parameters
+from .model import ASPP_PREFIX, ARCHITECTURES, aspp_diagnostics, build_model, split_new_parameters
 
 _AMP_DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16, "none": None}
 
@@ -962,6 +962,7 @@ def run_training(cfg, train_hf, val_hf, mapping, device, resume=False, model=Non
             "best_epoch": best_epoch,
             "early_stopping_counter": patience_counter,
             "epoch_minutes": (time.time() - epoch_start) / 60.0,
+            **aspp_diagnostics(model),   # yalnızca unet_aspp: projeksiyon ağırlık/bias L2 normları
         }
         history.append(row)
         pd.DataFrame(history).to_csv(cfg.history_file, index=False)
@@ -987,6 +988,8 @@ def run_training(cfg, train_hf, val_hf, mapping, device, resume=False, model=Non
               f"| toplam {row['data_steps']:,} veri / {row['optimizer_steps']:,} güncelleme "
               f"| AMP atlanan {row['amp_skipped_steps']} (toplam {row['total_amp_skipped_steps']})")
         print(f"Epoch dakika:    {row['epoch_minutes']:.2f} (validation {row['validation_minutes']:.2f})")
+        if "aspp_project_weight_norm" in row:
+            print(f"ASPP projeksiyon: ||W|| {row['aspp_project_weight_norm']:.4f} | ||b|| {row['aspp_project_bias_norm']:.4f}")
 
         if patience_counter >= cfg.early_stopping_patience:
             print("Early stopping: validation mIoU iyileşmedi.")

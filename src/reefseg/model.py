@@ -187,6 +187,20 @@ def split_new_parameters(model):
     return base, new
 
 
+def aspp_diagnostics(model):
+    """ASPP projeksiyonunun L2 (Frobenius) normları; ASPP'siz modelde boş sözlük.
+
+    Başlangıçta ikisi de 0'dır (y = x). Normun büyümesi, ASPP dalının modele ne ölçüde
+    katkı vermeye başladığını gösterir.
+    """
+    aspp = getattr(model, "aspp", None)
+    if not isinstance(aspp, ResidualASPP):
+        return {}
+    with torch.no_grad():
+        return {"aspp_project_weight_norm": float(aspp.project.weight.float().norm()),
+                "aspp_project_bias_norm": float(aspp.project.bias.float().norm())}
+
+
 def count_parameters(model):
     return sum(p.numel() for p in model.parameters())
 

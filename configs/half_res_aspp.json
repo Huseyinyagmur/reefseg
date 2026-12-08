@@ -6,7 +6,7 @@
   "image_scale": 0.5,
   "crop_size": 512,
   "batch_size": 1,
-  "max_epochs": 74,
+  "max_epochs": 90,
   "passes_per_epoch": 4,
   "expected_steps_per_epoch": 14320,
   "learning_rate": 5e-05,
@@ -16,7 +16,7 @@
   "scheduler_factor": 0.5,
   "scheduler_patience": 5,
   "min_lr": 1e-06,
-  "early_stopping_patience": 16,
+  "early_stopping_patience": 32,
   "seed": 42,
   "num_workers": 0,
   "cache_images": 2,
@@ -37,6 +37,6 @@
     "weighting": "gaussian",
     "input_scale": 0.5
   },
-  "notes": "17. deney. Başlangıç: E15 epoch 58 best_model.pth (model + Adam + ReduceLROnPlateau + GradScaler). Epoch 59'dan 74'e sabit 16 sanal epoch bütçesi; early_stopping_patience=16 ile erken durdurma fiilen kapalı, iki koşu aynı bütçeyi tamamlar. Veri, crop planı, augmentation (hafif geometrik), loss, LR 5e-5, WD, scheduler, seed ve validation yöntemi iki koşuda aynıdır. Tek fark: architecture. DENEY: bottleneck çıkışına Residual ASPP (1x1 + 3x3 dilation 3/6/12, 128 kanal/dal, GroupNorm, sıfır başlatılmış 1x1 projeksiyon). Taban Adam durumu taşınır, ASPP parametreleri ayrı Adam grubunda durumsuz başlar.",
+  "notes": "17. deney. Başlangıç: E15 epoch 58 best_model.pth (model + Adam + ReduceLROnPlateau + GradScaler). Epoch 59'dan 90'a sabit 32 sanal epoch bütçesi; early_stopping_patience=32 ile erken durdurma fiilen kapalı, iki koşu aynı bütçeyi tamamlar. Veri, crop planı, augmentation (hafif geometrik), loss, LR 5e-5, WD, scheduler, seed ve validation yöntemi iki koşuda aynıdır. Tek fark: architecture. DENEY: bottleneck çıkışına Residual ASPP (1x1 + 3x3 dilation 3/6/12, 128 kanal/dal, GroupNorm, sıfır başlatılmış 1x1 projeksiyon). Taban Adam durumu taşınır, ASPP parametreleri ayrı Adam grubunda durumsuz başlar.",
   "architecture": "unet_aspp"
 }
