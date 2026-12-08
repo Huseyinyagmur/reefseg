@@ -26,6 +26,12 @@ Sanal epoch (adım eşleştirme):
 - augmentation=True: hafif geometrik augmentation (light_geo_crop_plan).
 - init_checkpoint: yeni deneyi önceki bir checkpoint'ten başlatır (dosya yalnızca okunur).
 - track_validation_loss=True: her epoch sonunda validation loss (izleme amaçlı) kaydedilir.
+
+17. deney eklemeleri (varsayılan architecture="unet" ile önceki davranış değişmez):
+- architecture="unet_aspp": bottleneck çıkışına sıfır başlatılmış Residual ASPP (model.py).
+- "unet" checkpoint'inden "unet_aspp" başlatma: taban ağırlıkları, Adam durumu (yalnızca taban
+  parametreleri), scheduler ve GradScaler taşınır; ASPP parametreleri ikinci bir Adam grubunda
+  durumsuz başlar (bkz. initialize_from_checkpoint).
 """
 
 import json
@@ -54,7 +60,7 @@ from .data import (
 from .evaluation import evaluate_method, save_evaluation
 from .inference import InferenceMethod
 from .losses import combined_loss
-from .model import GroupNormUNet
+from .model import ASPP_PREFIX, ARCHITECTURES, build_model, split_new_parameters
 
 _AMP_DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16, "none": None}
 
@@ -105,6 +111,8 @@ class TrainingConfig:
     init_checkpoint: str = ""
     # True: her epoch sonunda validation loss da hesaplanır (yalnızca izleme; model seçimi mIoU ile).
     track_validation_loss: bool = False
+    # Model mimarisi: "unet" (GroupNorm U-Net) veya "unet_aspp" (bottleneck'te Residual ASPP).
+    architecture: str = "unet"
 
     # --- yollar -----------------------------------------------------------
     @staticmethod
@@ -164,6 +172,8 @@ class TrainingConfig:
         for flag in ("class_weights", "pretrained"):
             if getattr(self, flag):
                 raise NotImplementedError(f"{flag}=True bu eğitim altyapısında desteklenmiyor.")
+        if self.architecture not in ARCHITECTURES:
+            raise ValueError(f"architecture şunlardan biri olmalı: {sorted(ARCHITECTURES)}")
         if not self.validation_method:
             raise ValueError("validation_method tanımlanmalı.")
         method = self.build_validation_method()
@@ -563,6 +573,61 @@ def restore_checkpoint_state(state, model, optimizer, scheduler, scaler, cfg):
     }
 
 
+def build_optimizer(model, cfg):
+    """Adam. "unet": tek grup (önceki davranışla aynı). "unet_aspp": [taban, ASPP] iki grup.
+
+    İki grup, E15'in tek gruplu Adam durumunun taban parametrelerine birebir taşınabilmesi
+    içindir; iki grubun hiperparametreleri (LR, weight decay, betas) aynıdır.
+    """
+    base, new = split_new_parameters(model)
+    if cfg.architecture == "unet":
+        if new:
+            raise ValueError("architecture='unet' ama modelde ASPP parametreleri var.")
+        return torch.optim.Adam(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
+    if not new:
+        raise ValueError(f"architecture='{cfg.architecture}' ama modelde '{ASPP_PREFIX}*' parametresi yok.")
+    return torch.optim.Adam([{"params": base}, {"params": new}], lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
+
+
+def build_scheduler(optimizer, cfg):
+    return torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode="max", factor=cfg.scheduler_factor, patience=cfg.scheduler_patience, min_lr=cfg.min_lr)
+
+
+def _load_base_into_aspp(state, model, optimizer, scheduler, cfg):
+    """"unet" checkpoint'ini "unet_aspp" modeline/optimizer'ına açıkça taşır.
+
+    Model: eksik anahtarlar tam olarak `aspp.*` olmalı, beklenmeyen anahtar olmamalı; taban
+    ağırlıkları birebir kopyalanır, ASPP yeni başlatılmış (projeksiyon sıfır) kalır.
+    Optimizer: kayıtlı Adam durumu tek gruptur ve iki gruplu optimizer'a doğrudan yüklenemez.
+    Kayıtlı grup 0 (taban, aynı parametre sırası) aynen alınır; grup 1 (ASPP) grup 0'ın
+    hiperparametreleriyle eklenir ve durumu boştur (moment yok, step=0: Adam bias düzeltmesi
+    bu parametreler için baştan başlar). Sonuç birleşik bir state_dict olarak yüklenir.
+    Scheduler: durum (best, kötü epoch sayacı, cooldown) aynen; min_lrs grup sayısına genişletilir.
+    """
+    missing, unexpected = model.load_state_dict(state["model_state_dict"], strict=False)
+    aspp_keys = {k for k in model.state_dict() if k.startswith(ASPP_PREFIX)}
+    if unexpected or set(missing) != aspp_keys:
+        raise ValueError(f"Taban checkpoint ASPP modeline uymuyor: eksik={sorted(set(missing) - aspp_keys)}, "
+                         f"fazla={sorted(unexpected)}, yüklenmemiş ASPP dışı={sorted(aspp_keys - set(missing))}")
+
+    saved = state["optimizer_state_dict"]
+    base, new = split_new_parameters(model)
+    if len(saved["param_groups"]) != 1 or len(saved["param_groups"][0]["params"]) != len(base):
+        raise ValueError("Kayıtlı optimizer durumu, taban parametreleriyle aynı tek gruptan oluşmalı.")
+    if len(optimizer.param_groups) != 2 or len(optimizer.param_groups[1]["params"]) != len(new):
+        raise ValueError("ASPP optimizer'ı [taban, ASPP] iki grubundan oluşmalı.")
+    group0 = saved["param_groups"][0]
+    group1 = {**group0, "params": list(range(len(base), len(base) + len(new)))}
+    optimizer.load_state_dict({"state": saved["state"], "param_groups": [group0, group1]})
+
+    scheduler.load_state_dict(state["scheduler_state_dict"])
+    if scheduler.default_min_lr is not None and scheduler.default_min_lr != cfg.min_lr:
+        raise ValueError("Checkpoint'teki scheduler min_lr konfigürasyondan farklı.")
+    scheduler.min_lrs = [cfg.min_lr] * len(optimizer.param_groups)
+    scheduler._last_lr = [group["lr"] for group in optimizer.param_groups]
+
+
 def initialize_from_checkpoint(path, model, optimizer, scheduler, scaler, cfg):
     """Yeni bir deneyi önceki bir checkpoint'ten başlatır (resume değil, dosya yalnızca okunur).
 
@@ -580,16 +645,22 @@ def initialize_from_checkpoint(path, model, optimizer, scheduler, scaler, cfg):
             raise ValueError(f"Başlangıç checkpoint'inin {key} değeri farklı: "
                              f"{state['config'].get(key)} != {getattr(cfg, key)}")
 
-    model.load_state_dict(state["model_state_dict"])  # strict: tüm anahtarlar eşleşmeli
-    optimizer.load_state_dict(state["optimizer_state_dict"])
-    scheduler.load_state_dict(state["scheduler_state_dict"])
+    saved_architecture = state["config"].get("architecture", "unet")
+    if saved_architecture == cfg.architecture:
+        model.load_state_dict(state["model_state_dict"])  # strict: tüm anahtarlar eşleşmeli
+        optimizer.load_state_dict(state["optimizer_state_dict"])
+        scheduler.load_state_dict(state["scheduler_state_dict"])
+    elif (saved_architecture, cfg.architecture) == ("unet", "unet_aspp"):
+        _load_base_into_aspp(state, model, optimizer, scheduler, cfg)
+    else:
+        raise ValueError(f"'{saved_architecture}' checkpoint'inden '{cfg.architecture}' başlatılamaz.")
     scaler.load_state_dict(state["scaler_state_dict"])
 
     # Yüklenen optimizer/scheduler ayarları konfigürasyonla aynı olmalı (sessiz fark olmasın)
-    group = optimizer.param_groups[0]
-    if group["lr"] != cfg.learning_rate or group["weight_decay"] != cfg.weight_decay:
-        raise ValueError(f"Checkpoint LR/WD ({group['lr']}, {group['weight_decay']}) konfigürasyondan farklı "
-                         f"({cfg.learning_rate}, {cfg.weight_decay}).")
+    for group in optimizer.param_groups:
+        if group["lr"] != cfg.learning_rate or group["weight_decay"] != cfg.weight_decay:
+            raise ValueError(f"Checkpoint LR/WD ({group['lr']}, {group['weight_decay']}) konfigürasyondan farklı "
+                             f"({cfg.learning_rate}, {cfg.weight_decay}).")
     if scheduler.patience != cfg.scheduler_patience or scheduler.factor != cfg.scheduler_factor:
         raise ValueError("Checkpoint'teki scheduler ayarları konfigürasyondan farklı.")
     if optimizer_update_count(optimizer) != int(state["optimizer_steps"]):
@@ -797,16 +868,15 @@ def run_training(cfg, train_hf, val_hf, mapping, device, resume=False, model=Non
 
     set_seed(cfg.seed)
     if model is None:
-        model = GroupNormUNet(num_classes=config.NUM_CLASSES)
+        model = build_model(cfg.architecture, num_classes=config.NUM_CLASSES)
     model.to(device)
 
     _, sampler, loader = build_train_loader(cfg, train_hf, mapping, pin_memory=device.type == "cuda")
     planned_steps = check_steps_per_epoch(cfg, loader)
     print(f"Sanal epoch: {cfg.passes_per_epoch} geçiş × {len(loader):,} adım = {planned_steps:,} optimizer adımı")
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="max", factor=cfg.scheduler_factor, patience=cfg.scheduler_patience, min_lr=cfg.min_lr)
+    optimizer = build_optimizer(model, cfg)
+    scheduler = build_scheduler(optimizer, cfg)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
     include_cuda_rng = device.type == "cuda"
 

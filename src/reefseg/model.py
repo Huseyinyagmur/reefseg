@@ -109,6 +109,84 @@ class GroupNormUNet(nn.Module):
         return self.output_layer(decoder_output)
 
 
+# ---------------------------------------------------------------------------
+# 17. deney: Residual ASPP (bottleneck çıkışında, decoder'dan önce)
+# ---------------------------------------------------------------------------
+
+ASPP_BRANCH_CHANNELS = 128
+ASPP_RATES = (3, 6, 12)  # 512 crop -> 32x32 bottleneck; 12'den büyük oranlar çoğunlukla dolguya düşer
+ASPP_PREFIX = "aspp."    # yeni modülün state_dict anahtarlarının öneki
+
+
+class ResidualASPP(nn.Module):
+    """y = x + P(concat[B_1x1(x), B_r1(x), B_r2(x), B_r3(x)])
+
+    - Dallar: 1x1 conv ve 3x3 dilated conv'lar (dilation = padding = oran), her biri GroupNorm + ReLU.
+      Uzamsal boyut korunur; global image-pooling dalı bilinçli olarak yok (sliding-window
+      çıkarımında pencereye bağlı küresel bağlam üretirdi).
+    - P: 1x1 projeksiyon (bias'lı), ağırlığı ve bias'ı SIFIR başlatılır. Başlangıçta P(.) = 0
+      olduğundan y = x birebir sağlanır: model, ASPP'siz modelle aynı çıktıyı verir.
+    - Projeksiyondan sonra normalizasyon yok: sıfır girdi üzerinde GroupNorm'un gradyanı
+      sqrt(eps) ile ölçeklenip patlardı; artık dalı sade bir toplama olarak kalır.
+    """
+
+    def __init__(self, channels=512, branch_channels=ASPP_BRANCH_CHANNELS, rates=ASPP_RATES):
+        super().__init__()
+
+        def branch(kernel_size, dilation):
+            padding = 0 if kernel_size == 1 else dilation
+            return nn.Sequential(
+                nn.Conv2d(channels, branch_channels, kernel_size, padding=padding, dilation=dilation, bias=False),
+                make_group_norm(branch_channels),
+                nn.ReLU(inplace=True),
+            )
+
+        self.branches = nn.ModuleList([branch(1, 1)] + [branch(3, rate) for rate in rates])
+        self.project = nn.Conv2d(branch_channels * (1 + len(rates)), channels, kernel_size=1, bias=True)
+        nn.init.zeros_(self.project.weight)
+        nn.init.zeros_(self.project.bias)
+
+    def forward(self, x):
+        context = torch.cat([branch(x) for branch in self.branches], dim=1)
+        return x + self.project(context)
+
+
+class GroupNormUNetASPP(GroupNormUNet):
+    """GroupNormUNet + bottleneck çıkışında ResidualASPP.
+
+    Taban modülün adları değişmez; E15 checkpoint'i, eksik yalnızca `aspp.*` anahtarlarıyla
+    yüklenebilir. `aspp` en son kaydedildiği için model.parameters() önce taban parametreleri
+    (GroupNormUNet ile aynı sırada), sonra ASPP parametrelerini verir.
+    """
+
+    def __init__(self, num_classes=config.NUM_CLASSES):
+        super().__init__(num_classes=num_classes)
+        self.aspp = ResidualASPP(channels=512)
+
+    def forward(self, x):
+        features = self.encoder(x)
+        bottleneck_output = self.aspp(self.bottleneck(features[-1]))
+        decoder_output = self.decoder(bottleneck_output, features)
+        return self.output_layer(decoder_output)
+
+
+ARCHITECTURES = {"unet": GroupNormUNet, "unet_aspp": GroupNormUNetASPP}
+
+
+def build_model(architecture="unet", num_classes=config.NUM_CLASSES):
+    if architecture not in ARCHITECTURES:
+        raise ValueError(f"Bilinmeyen mimari: {architecture} (seçenekler: {sorted(ARCHITECTURES)})")
+    return ARCHITECTURES[architecture](num_classes=num_classes)
+
+
+def split_new_parameters(model):
+    """(taban parametreleri, yeni ASPP parametreleri); her liste model.parameters() sırasını korur."""
+    base, new = [], []
+    for name, param in model.named_parameters():
+        (new if name.startswith(ASPP_PREFIX) else base).append(param)
+    return base, new
+
+
 def count_parameters(model):
     return sum(p.numel() for p in model.parameters())
 
@@ -140,7 +218,9 @@ def load_model_from_checkpoint(path=config.BEST_CHECKPOINT_PATH, device="cpu"):
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     state_dict = checkpoint.get("model_state_dict", checkpoint)
 
-    model = GroupNormUNet(num_classes=config.NUM_CLASSES)
+    # Mimari checkpoint konfigürasyonundan okunur; alanı olmayan eski checkpoint'ler "unet"tir.
+    architecture = (checkpoint.get("config") or {}).get("architecture", "unet")
+    model = build_model(architecture, num_classes=config.NUM_CLASSES)
     model.load_state_dict(state_dict, strict=True)
     model.to(device).eval()
 
@@ -150,6 +230,7 @@ def load_model_from_checkpoint(path=config.BEST_CHECKPOINT_PATH, device="cpu"):
 
     info = {
         "path": str(path),
+        "architecture": architecture,
         "epoch": checkpoint.get("epoch"),
         "best_miou": checkpoint.get("best_miou"),
         "best_epoch": checkpoint.get("best_epoch"),

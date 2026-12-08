@@ -1,0 +1,16 @@
+true_class,predicted_as,share_of_true_pixels,pixels
+sea urchin,dark,0.8955674170341147,11577
+algae covered substrate,hard substrate,0.725990834945597,4272904
+other animal,hard substrate,0.6847409796412014,6794
+trash,hard substrate,0.5833295928901656,12996
+meandering dead,hard substrate,0.5431636680316478,527652
+other coral dead,hard substrate,0.5083667769875212,3843749
+crown of thorn,hard substrate,0.49009057265290223,20129
+clam,hard substrate,0.4882788875891762,257551
+massive/meandering dead,hard substrate,0.4513986100087703,2144709
+dead clam,hard substrate,0.399942876041009,26605
+sea cucumber,hard substrate,0.3625384020074576,30918
+other coral bleached,hard substrate,0.3479372425080422,246604
+dead clam,massive/meandering dead,0.3360993355581612,22358
+meandering bleached,sand,0.3360212410266496,116178
+fish,background,0.32058574647772575,346273
