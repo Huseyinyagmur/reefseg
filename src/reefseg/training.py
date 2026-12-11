@@ -32,6 +32,12 @@ Sanal epoch (adım eşleştirme):
 - "unet" checkpoint'inden "unet_aspp" başlatma: taban ağırlıkları, Adam durumu (yalnızca taban
   parametreleri), scheduler ve GradScaler taşınır; ASPP parametreleri ikinci bir Adam grubunda
   durumsuz başlar (bkz. initialize_from_checkpoint).
+
+18. deney eklemeleri (varsayılan sampler="grouped" ile önceki davranış bit düzeyinde değişmez):
+- sampler="rfs": Repeat Factor Sampling (sampling.py). Faktörler yalnızca train maskelerinden;
+  geçiş başına N çekim (adım sayısı aynı). Aynı geçişte tekrar seçilen görüntü, crop planında
+  `occurrence` sayesinde farklı crop/flip alır; ızgara crop'u yalnızca ilk çekime aittir.
+- Checkpoint'e RFS faktör özeti (SHA-256) yazılır; resume'da train maskeleri değişmişse reddedilir.
 """
 
 import json
@@ -61,6 +67,16 @@ from .evaluation import evaluate_method, save_evaluation
 from .inference import InferenceMethod
 from .losses import combined_loss
 from .model import ASPP_PREFIX, ARCHITECTURES, aspp_diagnostics, build_model, split_new_parameters
+from .sampling import AGGREGATIONS as RFS_AGGREGATIONS
+from .sampling import (
+    RepeatFactorCropSampler,
+    compute_class_presence,
+    decode_crop_index,
+    factor_fingerprint,
+    repeat_factors,
+)
+
+SAMPLERS = ("grouped", "rfs")
 
 _AMP_DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16, "none": None}
 
@@ -113,6 +129,13 @@ class TrainingConfig:
     track_validation_loss: bool = False
     # Model mimarisi: "unet" (GroupNorm U-Net) veya "unet_aspp" (bottleneck'te Residual ASPP).
     architecture: str = "unet"
+    # 18. deney: eğitim sampler'ı. "grouped" (varsayılan, önceki davranış) veya "rfs"
+    # (Repeat Factor Sampling, sampling.py). rfs_* alanları yalnızca sampler="rfs" iken kullanılır.
+    sampler: str = "grouped"
+    rfs_threshold: float = 0.1
+    rfs_aggregation: str = "max"
+    rfs_max_repeat: float = 4.0
+    rfs_min_pixels: int = 1
 
     # --- yollar -----------------------------------------------------------
     @staticmethod
@@ -174,6 +197,19 @@ class TrainingConfig:
                 raise NotImplementedError(f"{flag}=True bu eğitim altyapısında desteklenmiyor.")
         if self.architecture not in ARCHITECTURES:
             raise ValueError(f"architecture şunlardan biri olmalı: {sorted(ARCHITECTURES)}")
+        if self.sampler not in SAMPLERS:
+            raise ValueError(f"sampler şunlardan biri olmalı: {SAMPLERS}")
+        if self.sampler == "rfs":
+            if not self.augmentation:
+                raise ValueError("sampler='rfs' augmentation=True gerektirir (tekrarlar farklı crop/flip almalı).")
+            if not 0 < float(self.rfs_threshold) <= 1:
+                raise ValueError("rfs_threshold (0, 1] aralığında olmalı.")
+            if self.rfs_aggregation not in RFS_AGGREGATIONS:
+                raise ValueError(f"rfs_aggregation şunlardan biri olmalı: {RFS_AGGREGATIONS}")
+            if not float(self.rfs_max_repeat) >= 1:
+                raise ValueError("rfs_max_repeat en az 1 olmalı.")
+            if int(self.rfs_min_pixels) < 1:
+                raise ValueError("rfs_min_pixels en az 1 olmalı.")
         if not self.validation_method:
             raise ValueError("validation_method tanımlanmalı.")
         method = self.build_validation_method()
@@ -251,7 +287,8 @@ def grid_pass_for_image(seed, epoch, image_index, passes_per_epoch):
     return rng.randrange(passes_per_epoch)
 
 
-def light_geo_crop_plan(seed, epoch, pass_index, passes_per_epoch, image_index, image_width, crop_size):
+def light_geo_crop_plan(seed, epoch, pass_index, passes_per_epoch, image_index, image_width, crop_size,
+                        occurrence=0):
     """Bir görüntünün 2 crop'u için [(sol_kenar_A, flip_A), (sol_kenar_B, flip_B)] döndürür.
 
     Örnek: genişlik 1024, crop 512 -> en büyük sol kenar 512, orta nokta 256.
@@ -261,12 +298,19 @@ def light_geo_crop_plan(seed, epoch, pass_index, passes_per_epoch, image_index, 
     - Her crop bağımsız olarak 0.5 olasılıkla yatay çevrilir.
     Sonuç yalnızca (seed, epoch, geçiş, görüntü) değerlerine bağlıdır; global RNG'yi kullanmaz,
     bu yüzden resume sonrası ve aynı görüntünün iki crop'u için aynı plan üretilir.
+
+    occurrence (18. deney, RFS): aynı geçişte aynı görüntünün kaçıncı çekimi. 0 iken plan önceki
+    davranışla birebir aynıdır. >0 iken tohum occurrence'ı da içerir (farklı crop/flip) ve ızgara
+    kullanılmaz; ızgara geçişi yalnızca ilk çekime aittir.
     """
-    rng = random.Random(f"crop-{seed}-{global_pass_index(epoch, pass_index, passes_per_epoch)}-{image_index}")
+    key = f"crop-{seed}-{global_pass_index(epoch, pass_index, passes_per_epoch)}-{image_index}"
+    if occurrence:
+        key += f"-occ{int(occurrence)}"
+    rng = random.Random(key)
     max_left = image_width - crop_size
     middle = max_left // 2
 
-    if pass_index == grid_pass_for_image(seed, epoch, image_index, passes_per_epoch):
+    if not occurrence and pass_index == grid_pass_for_image(seed, epoch, image_index, passes_per_epoch):
         lefts = [0, max_left]
     else:
         lefts = [rng.randint(0, middle), rng.randint(middle, max_left)]
@@ -313,10 +357,10 @@ class ScaledCropDataset(Dataset):
         """Geçerli (sanal epoch, geçiş) çiftini kaydeder; crop planı buna göre üretilir."""
         self.epoch, self.pass_index = int(epoch), int(pass_index)
 
-    def crop_plan(self, image_index):
+    def crop_plan(self, image_index, occurrence=0):
         """Geçerli geçişte bu görüntünün iki crop'u için [(sol_kenar, flip), ...]."""
         return light_geo_crop_plan(self.seed, self.epoch, self.pass_index, self.passes_per_epoch,
-                                   image_index, self.scaled_size[0], self.crop_size)
+                                   image_index, self.scaled_size[0], self.crop_size, occurrence=occurrence)
 
     def __len__(self):
         return len(self.hf_split) * self.crops_per_image
@@ -342,14 +386,17 @@ class ScaledCropDataset(Dataset):
         return image, mask
 
     def __getitem__(self, idx):
-        image_index, crop_index = divmod(int(idx), self.crops_per_image)
+        # occurrence > 0 yalnızca RFS sampler'ından gelir (sampling.encode_crop_index); 0 iken eski indeks.
+        image_index, crop_index, occurrence = decode_crop_index(idx, len(self.hf_split), self.crops_per_image)
+        if occurrence and not self.augment:
+            raise ValueError("Tekrarlanan çekim (occurrence>0) augmentation olmadan aynı crop'u verir.")
         image, mask = self.load_scaled_pair(image_index)
         if not self.augment:
             box = self.boxes[crop_index]
             return image_to_tensor(image.crop(box)), mask_to_tensor(mask.crop(box), self.mapping)
 
         # Augmentation: görüntü ve maske AYNI kutuyla kırpılır, gerekirse BİRLİKTE çevrilir.
-        left, flip = self.crop_plan(image_index)[crop_index]
+        left, flip = self.crop_plan(image_index, occurrence)[crop_index]
         box = (left, 0, left + self.crop_size, self.crop_size)  # tek satır: üst kenar her zaman 0
         image_crop, mask_crop = image.crop(box), mask.crop(box)
         if flip:
@@ -427,12 +474,47 @@ def check_steps_per_epoch(cfg, loader):
     return planned
 
 
+def build_rfs_sampler(cfg, train_hf, mapping, crops_per_image):
+    """Train maskelerinden sınıf varlığını ve tekrar faktörlerini hesaplayıp RFS sampler'ı kurar.
+
+    Yalnızca `train_hf` okunur (compute_class_presence 'train' dışını reddeder). Hesap için
+    kullanılan presence, sınıf faktörleri ve özet, raporlama/resume için sampler'a eklenir.
+    """
+    # Train boyutu (1790) data.load_split'te zaten doğrulanır.
+    presence = compute_class_presence(train_hf, mapping, cfg.image_scale, cfg.rfs_min_pixels)
+    r_img, r_cls, freq = repeat_factors(presence, cfg.rfs_threshold, cfg.rfs_aggregation, cfg.rfs_max_repeat)
+    sampler = RepeatFactorCropSampler(r_img, crops_per_image, seed=cfg.seed)
+    sampler.presence, sampler.class_factors, sampler.class_frequency = presence, r_cls, freq
+    sampler.fingerprint = factor_fingerprint(presence, r_img)
+    return sampler
+
+
+def save_rfs_tables(sampler, mapping, output_dir):
+    """Eğitimde kullanılan faktör tablolarını deney klasörüne yazar."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"image_index": np.arange(sampler.num_images),
+                  "repeat_factor": sampler.repeat_factors,
+                  "num_classes_present": sampler.presence.sum(axis=1)}).to_csv(
+        output_dir / "rfs_image_repeat_factors.csv", index=False)
+    class_ids = np.arange(1, config.NUM_SEMANTIC_CLASSES + 1)
+    pd.DataFrame({"class_id": class_ids,
+                  "class_name": [mapping.name(c) for c in class_ids],
+                  "train_images": sampler.presence.sum(axis=0),
+                  "image_frequency": sampler.class_frequency,
+                  "class_repeat_factor": sampler.class_factors}).to_csv(
+        output_dir / "rfs_class_repeat_factors.csv", index=False)
+
+
 def build_train_loader(cfg, train_hf, mapping, pin_memory=False):
     """Eğitim dataset'i, sampler ve DataLoader'ı oluşturur."""
     assert_not_test_split(train_hf, role="eğitim")
     dataset = ScaledCropDataset(train_hf, mapping, cfg.crop_size, cfg.image_scale, cfg.cache_images,
                                 augment=cfg.augmentation, seed=cfg.seed, passes_per_epoch=cfg.passes_per_epoch)
-    sampler = ImageGroupedCropSampler(len(dataset), dataset.crops_per_image, seed=cfg.seed)
+    if cfg.sampler == "rfs":
+        sampler = build_rfs_sampler(cfg, train_hf, mapping, dataset.crops_per_image)
+    else:
+        sampler = ImageGroupedCropSampler(len(dataset), dataset.crops_per_image, seed=cfg.seed)
     loader = DataLoader(dataset, batch_size=cfg.batch_size, sampler=sampler,
                         num_workers=cfg.num_workers, pin_memory=pin_memory)
     return dataset, sampler, loader
@@ -502,7 +584,15 @@ def restore_rng_state(state):
 _RESUME_IGNORED_FIELDS = {"notes", "log_every", "num_workers", "cache_images"}
 
 
-def build_checkpoint_state(model, optimizer, scheduler, scaler, cfg, method, progress, include_cuda_rng=False):
+def _sampler_fingerprint_state(sampler):
+    """RFS sampler'ı için checkpoint'e eklenecek alanlar; diğer sampler'lar için boş."""
+    if getattr(sampler, "kind", None) != "rfs":
+        return {}
+    return {"kind": "rfs", "repeat_factor_sha256": sampler.fingerprint}
+
+
+def build_checkpoint_state(model, optimizer, scheduler, scaler, cfg, method, progress, include_cuda_rng=False,
+                           sampler=None):
     """Checkpoint sözlüğü: model, optimizer, scheduler, scaler, ilerleme, RNG ve sampler durumu."""
     return {
         "epoch": progress["epoch"],
@@ -522,6 +612,7 @@ def build_checkpoint_state(model, optimizer, scheduler, scaler, cfg, method, pro
             "seed": cfg.seed,
             "passes_per_epoch": cfg.passes_per_epoch,
             "next_global_pass": global_pass_index(progress["epoch"] + 1, 0, cfg.passes_per_epoch),
+            **_sampler_fingerprint_state(sampler),
         },
         "config": cfg.to_dict(),
         "validation_method": method.to_dict(),
@@ -531,7 +622,7 @@ def build_checkpoint_state(model, optimizer, scheduler, scaler, cfg, method, pro
     }
 
 
-def restore_checkpoint_state(state, model, optimizer, scheduler, scaler, cfg):
+def restore_checkpoint_state(state, model, optimizer, scheduler, scaler, cfg, sampler=None):
     """build_checkpoint_state çıktısını geri yükler ve ilerleme sözlüğünü döndürür.
 
     Konfigürasyon (ölçek, LR, patience vb.) veya sampler ayarı değişmişse hata verir;
@@ -551,6 +642,10 @@ def restore_checkpoint_state(state, model, optimizer, scheduler, scaler, cfg):
     expected_next = global_pass_index(int(state["epoch"]) + 1, 0, cfg.passes_per_epoch)
     if sampler_state["next_global_pass"] != expected_next:
         raise ValueError("Checkpoint'teki sampler konumu epoch ile tutarsız.")
+    current = _sampler_fingerprint_state(sampler)
+    saved = {k: sampler_state[k] for k in ("kind", "repeat_factor_sha256") if k in sampler_state}
+    if sampler is not None and current != saved:
+        raise ValueError("RFS tekrar faktörleri checkpoint'tekiyle uyuşmuyor (train maskeleri veya ayarlar değişmiş).")
 
     model.load_state_dict(state["model_state_dict"])
     optimizer.load_state_dict(state["optimizer_state_dict"])
@@ -743,7 +838,10 @@ def train_one_epoch(model, loader, sampler, optimizer, scaler, cfg, device, epoc
 
     for pass_index in range(passes):
         sampler.set_epoch(global_pass_index(epoch, pass_index, passes))
-        verify_pass_order(sampler)
+        if hasattr(sampler, "verify_pass"):
+            sampler.verify_pass()          # RFS: N çekim, her çekim tüm crop'larıyla
+        else:
+            verify_pass_order(sampler)
         # Augmentation'lı dataset crop koordinatlarını (sanal epoch, geçiş) çiftinden üretir.
         if hasattr(loader.dataset, "set_pass"):
             loader.dataset.set_pass(epoch, pass_index)
@@ -887,7 +985,7 @@ def run_training(cfg, train_hf, val_hf, mapping, device, resume=False, model=Non
         if not cfg.latest_checkpoint_file.is_file():
             raise FileNotFoundError(f"Resume checkpoint bulunamadı: {cfg.latest_checkpoint_file}")
         state = torch.load(cfg.latest_checkpoint_file, map_location=device, weights_only=False)
-        progress = restore_checkpoint_state(state, model, optimizer, scheduler, scaler, cfg)
+        progress = restore_checkpoint_state(state, model, optimizer, scheduler, scaler, cfg, sampler=sampler)
         del state
         if progress["patience_counter"] >= cfg.early_stopping_patience:
             print("Checkpoint early stopping ile bitmiş bir eğitime ait; devam edilecek epoch yok.")
@@ -902,6 +1000,8 @@ def run_training(cfg, train_hf, val_hf, mapping, device, resume=False, model=Non
               f"best mIoU {progress['best_miou']:.4f}, LR {optimizer.param_groups[0]['lr']:.2e})")
 
     cfg.save_json(cfg.output_path / "config_used.json")
+    if getattr(sampler, "kind", None) == "rfs":
+        save_rfs_tables(sampler, mapping, cfg.output_path)
     best_validation_dir = cfg.output_path / "best_validation"
     history = progress["history"]
     val_loss_loader = build_validation_loss_loader(cfg, val_hf, mapping) if cfg.track_validation_loss else None
@@ -968,7 +1068,7 @@ def run_training(cfg, train_hf, val_hf, mapping, device, resume=False, model=Non
         pd.DataFrame(history).to_csv(cfg.history_file, index=False)
 
         state = build_checkpoint_state(model, optimizer, scheduler, scaler, cfg, method, progress,
-                                       include_cuda_rng=include_cuda_rng)
+                                       include_cuda_rng=include_cuda_rng, sampler=sampler)
         if is_best:
             atomic_torch_save(state, cfg.best_checkpoint_file)
             save_evaluation(result, best_validation_dir)

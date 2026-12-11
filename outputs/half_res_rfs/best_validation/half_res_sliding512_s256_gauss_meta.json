@@ -1,0 +1,27 @@
+{
+  "method": {
+    "name": "half_res_sliding512_s256_gauss",
+    "mode": "sliding",
+    "hflip": false,
+    "tile_size": 512,
+    "window": 512,
+    "stride": 256,
+    "weighting": "gaussian",
+    "fallback_window": 512,
+    "fallback_stride": 256,
+    "input_scale": 0.5
+  },
+  "num_images": 170,
+  "total_seconds": 53.73261439986527,
+  "inference_seconds": 13.330256199929863,
+  "peak_memory_mb": 531.6552734375,
+  "fallback_count": 0,
+  "amp_dtype": "float16",
+  "checkpoint_sha256": "",
+  "mIoU": 0.24399371850487905,
+  "mean_dice": 0.342530366209126,
+  "pixel_accuracy": 0.6915619883740617,
+  "classes_in_metric": 37,
+  "valid_pixels": 309297014,
+  "test_used": false
+}

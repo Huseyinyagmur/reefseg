@@ -38,5 +38,10 @@
   "notes": "17. deney. Başlangıç: E15 epoch 58 best_model.pth (model + Adam + ReduceLROnPlateau + GradScaler). Epoch 59'dan 90'a sabit 32 sanal epoch bütçesi; early_stopping_patience=32 ile erken durdurma fiilen kapalı, iki koşu aynı bütçeyi tamamlar. Veri, crop planı, augmentation (hafif geometrik), loss, LR 5e-5, WD, scheduler, seed ve validation yöntemi iki koşuda aynıdır. Tek fark: architecture. KONTROL: E15 GroupNorm U-Net, değişiklik yok.",
   "init_checkpoint": "checkpoints_half_res_geo_aug/best_model.pth",
   "track_validation_loss": true,
-  "architecture": "unet"
+  "architecture": "unet",
+  "sampler": "grouped",
+  "rfs_threshold": 0.1,
+  "rfs_aggregation": "max",
+  "rfs_max_repeat": 4.0,
+  "rfs_min_pixels": 1
 }
