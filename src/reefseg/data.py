@@ -8,6 +8,7 @@ Davranış 12. notebook ile aynıdır:
 """
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -200,6 +201,41 @@ def load_sample_tensors(hf_split, index, mapping, image_scale=1.0):
     if image_scale != 1.0:
         image = resize_image(image, scaled_size(image.size, image_scale))
     return image_to_tensor(image), mask_to_tensor(mask, mapping)
+
+
+# ---------------------------------------------------------------------------
+# Site bilgisi (19. deney: görülen / görülmeyen site metrikleri)
+# ---------------------------------------------------------------------------
+
+_SITE_PATTERN = re.compile(r"(site\d+)_")
+
+
+def site_of_path(path):
+    """Dosya adındaki site öneki: 'site29_000001_010000_leftImg8bit.png' -> 'site29'."""
+    match = _SITE_PATTERN.match(Path(str(path)).name)
+    if match is None:
+        raise ValueError(f"Dosya adında site öneki yok: {path}")
+    return match.group(1)
+
+
+def image_paths(hf_split, batch_size=256):
+    """Split'teki her örneğin görüntü dosya adı, dataset indeks sırasıyla.
+
+    Hugging Face split'inde 'image' sütununun `path` alanı Arrow'dan okunur; görüntüler decode
+    edilmez. Testlerdeki sahte split'ler `image_paths` özniteliğiyle aynı bilgiyi verir.
+    """
+    if hasattr(hf_split, "image_paths"):
+        paths = list(hf_split.image_paths)
+    else:
+        arrow = hf_split.with_format("arrow")
+        paths = []
+        for start in range(0, len(hf_split), batch_size):
+            column = arrow[start:start + batch_size].column("image")
+            for chunk in column.chunks:
+                paths.extend(chunk.field("path").to_pylist())
+    if len(paths) != len(hf_split) or any(not p for p in paths):
+        raise ValueError(f"Görüntü yolları eksik: {len(paths)} yol, {len(hf_split)} örnek.")
+    return paths
 
 
 def assert_not_test_split(hf_split, role="eğitim/validation"):

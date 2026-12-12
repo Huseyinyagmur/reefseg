@@ -93,6 +93,43 @@ def metrics_from_confusion(confusion):
     return metrics_from_counts(tp, gt, pred)
 
 
+# ---------------------------------------------------------------------------
+# Robust mIoU (ikincil metrik)
+# ---------------------------------------------------------------------------
+
+ROBUST_MAX_EXCLUDED_IMAGES = 3   # validation'da <= 3 görüntüde bulunan sınıflar robust mIoU'dan çıkarılır
+
+
+def robust_class_mask(per_image_confusion, max_excluded_images=ROBUST_MAX_EXCLUDED_IMAGES):
+    """(C,) bool: sınıf, GT'de en az `max_excluded_images + 1` görüntüde var mı; ve görüntü sayıları (C,).
+
+    Yalnızca gerçek maskeye (confusion satırları) bakar; model tahmininden bağımsızdır. Void (ID 0)
+    confusion'a hiç girmediği için sayılmaz.
+    """
+    _, gt, _ = per_image_counts(per_image_confusion)
+    images_with_class = (gt > 0).sum(axis=0).astype(np.int64)
+    return images_with_class > int(max_excluded_images), images_with_class
+
+
+def robust_metrics(per_image_confusion, max_excluded_images=ROBUST_MAX_EXCLUDED_IMAGES):
+    """Dataset düzeyi confusion'dan robust mIoU: az görüntülü sınıflar ortalamadan çıkarılır.
+
+    Normal mIoU tanımı (GT'de bulunan tüm sınıflar) değişmez; bu yalnızca ikincil bir metriktir.
+    excluded_class_ids: GT'de bulunduğu halde (>=1 görüntü) çıkarılan sınıflar (1..39 ID'leri).
+    """
+    keep, images = robust_class_mask(per_image_confusion, max_excluded_images)
+    metrics = metrics_from_confusion(np.asarray(per_image_confusion).sum(axis=0))
+    used = metrics["present"] & keep
+    excluded = np.flatnonzero(metrics["present"] & ~keep) + 1
+    return {
+        "robust_mIoU": float(np.mean(metrics["iou"][used])) if used.any() else 0.0,
+        "robust_mean_dice": float(np.mean(metrics["dice"][used])) if used.any() else 0.0,
+        "robust_classes_in_metric": int(used.sum()),
+        "excluded_class_ids": [int(c) for c in excluded],
+        "images_with_class": images,
+    }
+
+
 def summary_row(metrics):
     """Metrik sözlüğünden yalnızca skaler değerleri döndürür (tablo satırı için)."""
     keys = ["mIoU", "mean_dice", "pixel_accuracy", "classes_in_metric", "valid_pixels"]

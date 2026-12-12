@@ -9,8 +9,15 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from . import config
+
+# 19. deney: normalizasyon tipi. "gn" (varsayılan) önceki modelle birebir aynıdır.
+NORMALIZATIONS = ("gn", "ibn")
+# "ibn" modunda ShallowIBNorm olan normlar: (encoder seviyesi, DoubleConv içindeki norm: "first"/"second").
+# İlk deney (IBN-a, sınırlı): yalnızca enc1'in ilk normu. Diğer tüm normlar GroupNorm kalır.
+IBN_POSITIONS = (("enc1", "first"),)
 
 
 def make_group_norm(channels, groups=config.GROUPS):
@@ -19,15 +26,63 @@ def make_group_norm(channels, groups=config.GROUPS):
     return nn.GroupNorm(num_groups=groups, num_channels=channels)
 
 
+class ShallowIBNorm(nn.Module):
+    """IBN-a tarzı normalizasyon (Pan ve ark., 2018), BatchNorm yerine GroupNorm ile.
+
+    - İlk C/2 kanal: instance normalization (görüntü ve kanal başına; GroupNorm(groups=kanal)
+      ile matematiksel olarak aynıdır). Renk/kontrast gibi görüntüye özgü "stil" istatistiklerini siler.
+    - Son C/2 kanal: orijinal GroupNorm(8, C) ile AYNI gruplar (grup genişliği C/8 korunur);
+      bu kanalların çıktısı orijinal katmanla birebir aynıdır.
+    - Affine: kanal başına `weight`/`bias` (C,). Anahtar adları ve şekiller nn.GroupNorm ile aynıdır,
+      tampon (buffer) yoktur; GN checkpoint'i strict=True ile yüklenir.
+    - Batch istatistiği kullanmaz; her örnek bağımsız normalize edilir (batch size 1 güvenli).
+    """
+
+    def __init__(self, channels, groups=config.GROUPS, eps=1e-5):
+        super().__init__()
+        if channels % groups != 0:
+            raise ValueError(f"{channels} kanal, {groups} gruba bölünemiyor.")
+        group_width = channels // groups
+        instance_channels = channels // 2
+        if instance_channels % group_width != 0:
+            raise ValueError(f"{channels} kanalın yarısı {group_width} genişlikli gruplara bölünemiyor.")
+        self.num_channels = channels
+        self.instance_channels = instance_channels
+        self.gn_groups = (channels - instance_channels) // group_width
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(channels))
+        self.bias = nn.Parameter(torch.zeros(channels))
+
+    def forward(self, x):
+        h = self.instance_channels
+        instance = F.group_norm(x[:, :h], h, self.weight[:h], self.bias[:h], self.eps)
+        grouped = F.group_norm(x[:, h:], self.gn_groups, self.weight[h:], self.bias[h:], self.eps)
+        return torch.cat([instance, grouped], dim=1)
+
+    def extra_repr(self):
+        return (f"{self.num_channels}, instance={self.instance_channels}, "
+                f"gn_groups={self.gn_groups}, eps={self.eps}")
+
+
+def make_norm(channels, normalization="gn"):
+    if normalization == "gn":
+        return make_group_norm(channels)
+    if normalization == "ibn":
+        return ShallowIBNorm(channels)
+    raise ValueError(f"Bilinmeyen normalizasyon: {normalization} (seçenekler: {NORMALIZATIONS})")
+
+
 class DoubleConv(nn.Module):
-    def __init__(self, in_channels, out_channels):
+    """conv-norm-ReLU-conv-norm-ReLU. first_norm/second_norm: "gn" (varsayılan) veya "ibn"."""
+
+    def __init__(self, in_channels, out_channels, first_norm="gn", second_norm="gn"):
         super().__init__()
         self.double_conv = nn.Sequential(
             nn.Conv2d(in_channels, out_channels, 3, padding=1, bias=False),
-            make_group_norm(out_channels),
+            make_norm(out_channels, first_norm),
             nn.ReLU(inplace=True),
             nn.Conv2d(out_channels, out_channels, 3, padding=1, bias=False),
-            make_group_norm(out_channels),
+            make_norm(out_channels, second_norm),
             nn.ReLU(inplace=True),
         )
 
@@ -36,13 +91,20 @@ class DoubleConv(nn.Module):
 
 
 class Encoder(nn.Module):
-    def __init__(self):
+    def __init__(self, normalization="gn"):
         super().__init__()
+        if normalization not in NORMALIZATIONS:
+            raise ValueError(f"Bilinmeyen normalizasyon: {normalization} (seçenekler: {NORMALIZATIONS})")
+
+        def norms_for(level):
+            return tuple(normalization if (level, position) in IBN_POSITIONS else "gn"
+                         for position in ("first", "second"))
+
         self.pool = nn.MaxPool2d(2, 2)
-        self.enc1 = DoubleConv(3, 32)
-        self.enc2 = DoubleConv(32, 64)
-        self.enc3 = DoubleConv(64, 128)
-        self.enc4 = DoubleConv(128, 256)
+        self.enc1 = DoubleConv(3, 32, *norms_for("enc1"))
+        self.enc2 = DoubleConv(32, 64, *norms_for("enc2"))
+        self.enc3 = DoubleConv(64, 128, *norms_for("enc3"))
+        self.enc4 = DoubleConv(128, 256, *norms_for("enc4"))
 
     def forward(self, x):
         x1 = self.enc1(x)
@@ -93,11 +155,16 @@ class OutputLayer(nn.Module):
 
 
 class GroupNormUNet(nn.Module):
-    """32-64-128-256 kodlayıcı, 512 bottleneck, 40 çıkış kanalı (kanal 0 kullanılmaz)."""
+    """32-64-128-256 kodlayıcı, 512 bottleneck, 40 çıkış kanalı (kanal 0 kullanılmaz).
 
-    def __init__(self, num_classes=config.NUM_CLASSES):
+    normalization="ibn": yalnızca IBN_POSITIONS (enc1 ilk norm) ShallowIBNorm olur; topoloji, kanal sayıları,
+    parametre adları ve şekilleri aynı kalır.
+    """
+
+    def __init__(self, num_classes=config.NUM_CLASSES, normalization="gn"):
         super().__init__()
-        self.encoder = Encoder()
+        self.normalization = normalization
+        self.encoder = Encoder(normalization)
         self.bottleneck = Bottleneck()
         self.decoder = Decoder()
         self.output_layer = OutputLayer(32, num_classes)
@@ -159,8 +226,8 @@ class GroupNormUNetASPP(GroupNormUNet):
     (GroupNormUNet ile aynı sırada), sonra ASPP parametrelerini verir.
     """
 
-    def __init__(self, num_classes=config.NUM_CLASSES):
-        super().__init__(num_classes=num_classes)
+    def __init__(self, num_classes=config.NUM_CLASSES, normalization="gn"):
+        super().__init__(num_classes=num_classes, normalization=normalization)
         self.aspp = ResidualASPP(channels=512)
 
     def forward(self, x):
@@ -173,10 +240,12 @@ class GroupNormUNetASPP(GroupNormUNet):
 ARCHITECTURES = {"unet": GroupNormUNet, "unet_aspp": GroupNormUNetASPP}
 
 
-def build_model(architecture="unet", num_classes=config.NUM_CLASSES):
+def build_model(architecture="unet", num_classes=config.NUM_CLASSES, normalization="gn"):
     if architecture not in ARCHITECTURES:
         raise ValueError(f"Bilinmeyen mimari: {architecture} (seçenekler: {sorted(ARCHITECTURES)})")
-    return ARCHITECTURES[architecture](num_classes=num_classes)
+    if normalization not in NORMALIZATIONS:
+        raise ValueError(f"Bilinmeyen normalizasyon: {normalization} (seçenekler: {NORMALIZATIONS})")
+    return ARCHITECTURES[architecture](num_classes=num_classes, normalization=normalization)
 
 
 def split_new_parameters(model):
@@ -234,7 +303,9 @@ def load_model_from_checkpoint(path=config.BEST_CHECKPOINT_PATH, device="cpu"):
 
     # Mimari checkpoint konfigürasyonundan okunur; alanı olmayan eski checkpoint'ler "unet"tir.
     architecture = (checkpoint.get("config") or {}).get("architecture", "unet")
-    model = build_model(architecture, num_classes=config.NUM_CLASSES)
+    # Normalizasyon da config'ten okunur; alanı olmayan (19. deneyden önceki) checkpoint'ler "gn"dir.
+    normalization = (checkpoint.get("config") or {}).get("normalization", "gn")
+    model = build_model(architecture, num_classes=config.NUM_CLASSES, normalization=normalization)
     model.load_state_dict(state_dict, strict=True)
     model.to(device).eval()
 
@@ -245,6 +316,7 @@ def load_model_from_checkpoint(path=config.BEST_CHECKPOINT_PATH, device="cpu"):
     info = {
         "path": str(path),
         "architecture": architecture,
+        "normalization": normalization,
         "epoch": checkpoint.get("epoch"),
         "best_miou": checkpoint.get("best_miou"),
         "best_epoch": checkpoint.get("best_epoch"),

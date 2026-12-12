@@ -38,6 +38,18 @@ Sanal epoch (adım eşleştirme):
   geçiş başına N çekim (adım sayısı aynı). Aynı geçişte tekrar seçilen görüntü, crop planında
   `occurrence` sayesinde farklı crop/flip alır; ızgara crop'u yalnızca ilk çekime aittir.
 - Checkpoint'e RFS faktör özeti (SHA-256) yazılır; resume'da train maskeleri değişmişse reddedilir.
+
+19. deney eklemeleri (varsayılan normalization="gn", site_metrics=False, track_peak_vram=False ile
+önceki davranış ve history kolonları değişmez):
+- normalization="ibn": model.IBN_POSITIONS normları (enc1 ilk norm) ShallowIBNorm. Parametre adları/şekilleri aynı;
+  "gn" checkpoint'i strict yüklenir (yalnızca gn -> ibn başlatmaya izin verilir), Adam durumu tek grup
+  olarak aynen taşınır.
+- site_metrics=True: her epoch validation confusion'larından site bazlı mIoU ve görülen/görülmeyen
+  site mIoU'su history'ye yazılır (yalnızca izleme; model seçimi yine toplam mIoU ile).
+- track_peak_vram=True: epoch başına eğitim ve validation tepe VRAM'i history'ye yazılır.
+- reset_selection_state=True (yalnızca init_checkpoint ile): eğitimden önce validation ölçülür, scheduler best bu
+  ölçüme ayarlanır, koşunun best_miou'su bağımsız başlar (bkz. reset_selection_state). Resume'da tekrar uygulanmaz.
+- save_final_epoch_snapshot=True: max_epochs checkpoint'i ayrıca epoch_XXX_model.pth olarak saklanır.
 """
 
 import json
@@ -57,16 +69,26 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 from . import config
 from .data import (
     assert_not_test_split,
+    image_paths,
     image_to_tensor,
     mask_to_tensor,
     resize_image,
     resize_mask,
     scaled_size,
+    site_of_path,
 )
-from .evaluation import evaluate_method, save_evaluation
+from .evaluation import evaluate_method, save_evaluation, site_metrics
 from .inference import InferenceMethod
 from .losses import combined_loss
-from .model import ASPP_PREFIX, ARCHITECTURES, aspp_diagnostics, build_model, split_new_parameters
+from .model import (
+    ASPP_PREFIX,
+    ARCHITECTURES,
+    NORMALIZATIONS,
+    aspp_diagnostics,
+    build_model,
+    count_parameters,
+    split_new_parameters,
+)
 from .sampling import AGGREGATIONS as RFS_AGGREGATIONS
 from .sampling import (
     RepeatFactorCropSampler,
@@ -136,6 +158,22 @@ class TrainingConfig:
     rfs_aggregation: str = "max"
     rfs_max_repeat: float = 4.0
     rfs_min_pixels: int = 1
+    # 19. deney: "gn" (varsayılan, önceki model) veya "ibn" (enc1 ilk normunda shallow IBN).
+    normalization: str = "gn"
+    # 19. deney izleme bayrakları (eğitimi etkilemez): site bazlı mIoU ve epoch başına tepe VRAM.
+    site_metrics: bool = False
+    track_peak_vram: bool = False
+    # 19. deney: init_checkpoint'ten başlarken model seçim durumunu koşuya özel başlatır. Eğitimden önce
+    # validation ölçülür; ReduceLROnPlateau'nun best'i bu ölçüme ayarlanır (patience/factor/min_lr aynı),
+    # koşunun best_miou'su bağımsız başlar (ilk epoch da best olarak kaydedilebilir). Bkz. reset_selection_state.
+    reset_selection_state: bool = False
+    # True: max_epochs'taki checkpoint ayrıca epoch_XXX_model.pth olarak saklanır (latest her epoch yazılır).
+    save_final_epoch_snapshot: bool = False
+    # 20. deney: crop başına ölçek ~ U(scale_jitter_min, scale_jitter_max) (bkz. scale_jitter_crop_plan).
+    # Flip ve göreli yatay konum light_geo planıyla aynıdır; image_scale yalnızca validation ölçeğini belirler.
+    scale_jitter: bool = False
+    scale_jitter_min: float = 0.375
+    scale_jitter_max: float = 0.75
 
     # --- yollar -----------------------------------------------------------
     @staticmethod
@@ -197,6 +235,10 @@ class TrainingConfig:
                 raise NotImplementedError(f"{flag}=True bu eğitim altyapısında desteklenmiyor.")
         if self.architecture not in ARCHITECTURES:
             raise ValueError(f"architecture şunlardan biri olmalı: {sorted(ARCHITECTURES)}")
+        if self.normalization not in NORMALIZATIONS:
+            raise ValueError(f"normalization şunlardan biri olmalı: {NORMALIZATIONS}")
+        if self.reset_selection_state and not self.init_checkpoint:
+            raise ValueError("reset_selection_state yalnızca init_checkpoint ile kullanılabilir.")
         if self.sampler not in SAMPLERS:
             raise ValueError(f"sampler şunlardan biri olmalı: {SAMPLERS}")
         if self.sampler == "rfs":
@@ -210,6 +252,13 @@ class TrainingConfig:
                 raise ValueError("rfs_max_repeat en az 1 olmalı.")
             if int(self.rfs_min_pixels) < 1:
                 raise ValueError("rfs_min_pixels en az 1 olmalı.")
+        if self.scale_jitter:
+            if not self.augmentation:
+                raise ValueError("scale_jitter=True augmentation=True gerektirir (flip/konum planı light_geo'dan gelir).")
+            if self.sampler != "grouped":
+                raise ValueError("scale_jitter yalnızca sampler='grouped' ile desteklenir.")
+            if not 0 < float(self.scale_jitter_min) <= float(self.scale_jitter_max):
+                raise ValueError("0 < scale_jitter_min <= scale_jitter_max olmalı.")
         if not self.validation_method:
             raise ValueError("validation_method tanımlanmalı.")
         method = self.build_validation_method()
@@ -318,6 +367,37 @@ def light_geo_crop_plan(seed, epoch, pass_index, passes_per_epoch, image_index, 
     return [(left, rng.random() < HFLIP_PROBABILITY) for left in lefts]
 
 
+def scale_jitter_crop_plan(seed, epoch, pass_index, passes_per_epoch, image_index, original_size, crop_size,
+                           scale_min, scale_max, occurrence=0):
+    """20. deney: bir görüntünün 2 crop'u için ölçekli crop planı (yalnızca ölçek, kontrol planından farklıdır).
+
+    Her crop için sözlük: scale, scaled_size (Ws, Hs), left, top, flip.
+    - Flip ve göreli yatay konum, aynı (seed, epoch, geçiş, görüntü) için light_geo_crop_plan'dan alınır:
+      left = round(left_0.5 / max_left_0.5 * max_left_s). Ölçek 0.5 iken plan kontrolle birebir aynıdır;
+      ızgara geçişinde sol kenarlar 0 ve max_left olur.
+    - Ölçek, crop başına ayrı bir RNG'den U(scale_min, scale_max); Ws = round(W*s), Hs = round(H*s).
+    - Dikey konum: Hs > crop ise aynı RNG'den top ~ U{0..Hs-crop}; Hs <= crop ise top = 0 (alttan doldurulur).
+    """
+    width, height = original_size
+    half_width = width // 2
+    control = light_geo_crop_plan(seed, epoch, pass_index, passes_per_epoch, image_index, half_width, crop_size,
+                                  occurrence=occurrence)
+    control_max_left = half_width - crop_size
+    plan = []
+    for crop_index, (control_left, flip) in enumerate(control):
+        key = f"scale-{seed}-{global_pass_index(epoch, pass_index, passes_per_epoch)}-{image_index}-{crop_index}"
+        if occurrence:
+            key += f"-occ{int(occurrence)}"
+        rng = random.Random(key)
+        scale = float(scale_min) if scale_min == scale_max else rng.uniform(float(scale_min), float(scale_max))
+        scaled = (int(round(width * scale)), int(round(height * scale)))
+        max_left = scaled[0] - crop_size
+        left = int(round(control_left / control_max_left * max_left)) if control_max_left else 0
+        top = rng.randint(0, scaled[1] - crop_size) if scaled[1] > crop_size else 0
+        plan.append({"scale": scale, "scaled_size": scaled, "left": left, "top": top, "flip": bool(flip)})
+    return plan
+
+
 class ScaledCropDataset(Dataset):
     """Görüntüyü `image_scale` ile yeniden boyutlandırıp crop'lar üretir.
 
@@ -331,13 +411,15 @@ class ScaledCropDataset(Dataset):
     """
 
     def __init__(self, hf_split, mapping, crop_size=config.CROP_SIZE, image_scale=1.0, cache_images=2,
-                 augment=False, seed=config.SEED, passes_per_epoch=1):
+                 augment=False, seed=config.SEED, passes_per_epoch=1, scale_jitter=None):
         self.hf_split = hf_split
         self.mapping = mapping
         self.crop_size = int(crop_size)
         self.image_scale = float(image_scale)
         self.cache_images = int(cache_images)
         self.image_cache = OrderedDict()
+        # 20. deney: (scale_min, scale_max) verilirse her crop kendi ölçeğiyle orijinal görüntüden üretilir.
+        self.scale_jitter = None if scale_jitter is None else (float(scale_jitter[0]), float(scale_jitter[1]))
 
         first = hf_split[0]
         self.original_size = first["image"].size  # (genişlik, yükseklik)
@@ -352,13 +434,28 @@ class ScaledCropDataset(Dataset):
         if self.augment and not (self.crops_per_image == 2 and self.scaled_size[1] == self.crop_size):
             raise ValueError(f"Augmentation yalnızca 1 satır x 2 crop düzeninde desteklenir; "
                              f"ölçekli boyut {self.scaled_size}, crop {self.crop_size}.")
+        if self.scale_jitter is not None:
+            smin, smax = self.scale_jitter
+            if not self.augment:
+                raise ValueError("scale_jitter augmentation=True gerektirir.")
+            if not 0 < smin <= smax:
+                raise ValueError(f"Geçersiz ölçek aralığı: {self.scale_jitter}")
+            if round(self.original_size[0] * smin) < self.crop_size:
+                raise ValueError(f"En küçük ölçekte ({smin}) genişlik crop boyutundan küçük; yatay crop sığmaz.")
 
     def set_pass(self, epoch, pass_index):
         """Geçerli (sanal epoch, geçiş) çiftini kaydeder; crop planı buna göre üretilir."""
         self.epoch, self.pass_index = int(epoch), int(pass_index)
 
     def crop_plan(self, image_index, occurrence=0):
-        """Geçerli geçişte bu görüntünün iki crop'u için [(sol_kenar, flip), ...]."""
+        """Geçerli geçişte bu görüntünün iki crop'u için [(sol_kenar, flip), ...].
+
+        scale_jitter verilmişse scale_jitter_crop_plan sözlükleri döner.
+        """
+        if self.scale_jitter is not None:
+            return scale_jitter_crop_plan(self.seed, self.epoch, self.pass_index, self.passes_per_epoch, image_index,
+                                          self.original_size, self.crop_size, *self.scale_jitter,
+                                          occurrence=occurrence)
         return light_geo_crop_plan(self.seed, self.epoch, self.pass_index, self.passes_per_epoch,
                                    image_index, self.scaled_size[0], self.crop_size, occurrence=occurrence)
 
@@ -385,11 +482,64 @@ class ScaledCropDataset(Dataset):
             self.image_cache.popitem(last=False)
         return image, mask
 
+    def load_original_pair(self, image_index):
+        """Orijinal çözünürlüklü (PIL RGB görüntü, PIL ham maske) çifti (scale-jitter; küçük LRU önbellekli)."""
+        key = ("original", int(image_index))
+        if key in self.image_cache:
+            self.image_cache.move_to_end(key)
+            return self.image_cache[key]
+        sample = self.hf_split[int(image_index)]
+        image = sample["image"].convert("RGB")
+        mask = sample["label"]
+        if image.size != self.original_size or mask.size != self.original_size:
+            raise ValueError(f"Görüntü {image_index} boyutu beklenenden farklı: {image.size}, {mask.size}")
+        if mask.mode not in {"L", "P", "I", "I;16"}:
+            raise ValueError(f"Beklenmeyen maske modu: {mask.mode}")
+        self.image_cache[key] = (image, mask)
+        while len(self.image_cache) > self.cache_images:
+            self.image_cache.popitem(last=False)
+        return image, mask
+
+    def _scale_jitter_item(self, image_index, crop_index, occurrence):
+        """Ölçekli crop: tüm görüntüyü (Ws, Hs) boyutuna getirip (left, top) noktasından kırpmakla eşdeğer.
+
+        Görüntü: PIL `resize(box=...)` bilinear (antialias); filtre ağırlıkları tam görüntüye göre hesaplanır,
+        kaynak kutusu ölçekli koordinatların orijinal karşılığıdır (tam yeniden boyutlandırma + kırpmadan farkı
+        sabit noktalı yuvarlama kadar, <= 3/255). Maske: tüm maske nearest ile (Ws, Hs), sonra aynı tamsayı
+        kutuyla kırpma (ham fine ID'ler, sonra LUT). Hs < crop ise görüntü alttan reflect ile (çıkarımdaki _pad_right_bottom ile aynı),
+        maske 0 (void, loss'a girmez) ile doldurulur. Flip görüntü ve maskeye birlikte uygulanır.
+        """
+        image, mask = self.load_original_pair(image_index)
+        crop = self.crop_plan(image_index, occurrence)[crop_index]
+        width, height = self.original_size
+        ws, hs = crop["scaled_size"]
+        ch = min(self.crop_size, hs)
+        fx, fy = width / ws, height / hs
+        box = (crop["left"] * fx, crop["top"] * fy, (crop["left"] + self.crop_size) * fx, (crop["top"] + ch) * fy)
+        image_crop = image.resize((self.crop_size, ch), Image.Resampling.BILINEAR, box=box)
+        # Maske: tanımın kendisi (tüm maske nearest ile (Ws, Hs) boyutuna, sonra tamsayı kutuyla kırpma). box ile
+        # nearest örnekleme kayan nokta eşitliklerinde komşu kaynak satırını seçebildiği için kullanılmaz.
+        mask_crop = resize_mask(mask, (ws, hs)).crop((crop["left"], crop["top"], crop["left"] + self.crop_size,
+                                                      crop["top"] + ch))
+        image_t = image_to_tensor(image_crop)
+        mask_t = mask_to_tensor(mask_crop, self.mapping)
+        if ch < self.crop_size:
+            pad = self.crop_size - ch
+            mode = "reflect" if pad < ch else "constant"
+            image_t = torch.nn.functional.pad(image_t.unsqueeze(0), (0, 0, 0, pad), mode=mode).squeeze(0)
+            mask_t = torch.nn.functional.pad(mask_t, (0, 0, 0, pad), value=config.IGNORE_INDEX)
+        if crop["flip"]:
+            image_t = torch.flip(image_t, dims=[-1])
+            mask_t = torch.flip(mask_t, dims=[-1])
+        return image_t.contiguous(), mask_t.contiguous()
+
     def __getitem__(self, idx):
         # occurrence > 0 yalnızca RFS sampler'ından gelir (sampling.encode_crop_index); 0 iken eski indeks.
         image_index, crop_index, occurrence = decode_crop_index(idx, len(self.hf_split), self.crops_per_image)
         if occurrence and not self.augment:
             raise ValueError("Tekrarlanan çekim (occurrence>0) augmentation olmadan aynı crop'u verir.")
+        if self.scale_jitter is not None:
+            return self._scale_jitter_item(image_index, crop_index, occurrence)
         image, mask = self.load_scaled_pair(image_index)
         if not self.augment:
             box = self.boxes[crop_index]
@@ -509,8 +659,10 @@ def save_rfs_tables(sampler, mapping, output_dir):
 def build_train_loader(cfg, train_hf, mapping, pin_memory=False):
     """Eğitim dataset'i, sampler ve DataLoader'ı oluşturur."""
     assert_not_test_split(train_hf, role="eğitim")
+    scale_jitter = (cfg.scale_jitter_min, cfg.scale_jitter_max) if cfg.scale_jitter else None
     dataset = ScaledCropDataset(train_hf, mapping, cfg.crop_size, cfg.image_scale, cfg.cache_images,
-                                augment=cfg.augmentation, seed=cfg.seed, passes_per_epoch=cfg.passes_per_epoch)
+                                augment=cfg.augmentation, seed=cfg.seed, passes_per_epoch=cfg.passes_per_epoch,
+                                scale_jitter=scale_jitter)
     if cfg.sampler == "rfs":
         sampler = build_rfs_sampler(cfg, train_hf, mapping, dataset.crops_per_image)
     else:
@@ -740,6 +892,13 @@ def initialize_from_checkpoint(path, model, optimizer, scheduler, scaler, cfg):
             raise ValueError(f"Başlangıç checkpoint'inin {key} değeri farklı: "
                              f"{state['config'].get(key)} != {getattr(cfg, key)}")
 
+    # Normalizasyon: aynı tip veya gn -> ibn (parametreler birebir aynı; yalnızca IBN katmanlarındaki
+    # normalizasyon istatistikleri değişir). ibn -> gn başlatma reddedilir.
+    saved_normalization = state["config"].get("normalization", "gn")
+    if saved_normalization != cfg.normalization and (saved_normalization, cfg.normalization) != ("gn", "ibn"):
+        raise ValueError(f"'{saved_normalization}' normalizasyonlu checkpoint'ten '{cfg.normalization}' "
+                         "başlatılamaz.")
+
     saved_architecture = state["config"].get("architecture", "unet")
     if saved_architecture == cfg.architecture:
         model.load_state_dict(state["model_state_dict"])  # strict: tüm anahtarlar eşleşmeli
@@ -771,6 +930,25 @@ def initialize_from_checkpoint(path, model, optimizer, scheduler, scaler, cfg):
         "patience_counter": 0,
         "history": [],                            # yeni deneyin history'si yalnızca yeni epoch'ları içerir
     }
+
+
+def reset_selection_state(progress, scheduler, start_miou):
+    """Devralınan seçim durumunu koşunun kendi başlangıç ölçümüne göre yeniden kurar (19. deney).
+
+    - ReduceLROnPlateau: `best` = eğitimden önce ölçülen validation mIoU; kötü epoch ve cooldown
+      sayaçları sıfır. patience, factor, min_lr, threshold ve mevcut LR değişmez.
+    - Koşunun best_miou'su -1: ilk validation da best checkpoint olarak kaydedilebilir.
+    GN kontrolünde ölçülen başlangıç (0.2378) devralınan değerle aynı olduğundan scheduler davranışı
+    değişmez; kural iki kolda da aynıdır, yalnızca IBN'in başlangıç noktası farklıdır.
+    """
+    start_miou = float(start_miou)
+    if not np.isfinite(start_miou):
+        raise ValueError(f"Başlangıç mIoU'su sonlu olmalı: {start_miou}")
+    scheduler.best = start_miou
+    scheduler.num_bad_epochs = 0
+    scheduler.cooldown_counter = 0
+    progress.update(best_miou=-1.0, best_epoch=0, patience_counter=0)
+    return progress
 
 
 def per_class_table(metrics, class_names):
@@ -966,8 +1144,19 @@ def run_training(cfg, train_hf, val_hf, mapping, device, resume=False, model=Non
 
     set_seed(cfg.seed)
     if model is None:
-        model = build_model(cfg.architecture, num_classes=config.NUM_CLASSES)
+        model = build_model(cfg.architecture, num_classes=config.NUM_CLASSES, normalization=cfg.normalization)
     model.to(device)
+    print(f"Model: {cfg.architecture} | normalizasyon {cfg.normalization} | {count_parameters(model):,} parametre")
+
+    # Site metrikleri: validation siteleri dataset indeks sırasıyla; "görülen" = train'de de bulunan site
+    val_sites = train_sites = None
+    if cfg.site_metrics:
+        val_sites = [site_of_path(p) for p in image_paths(val_hf)]
+        train_sites = {site_of_path(p) for p in image_paths(train_hf)}
+        counts = pd.Series(val_sites).value_counts().to_dict()
+        print(f"Validation siteleri: {counts} | train'de olmayan: "
+              f"{sorted(set(val_sites) - train_sites)}")
+    track_vram = cfg.track_peak_vram and device.type == "cuda"
 
     _, sampler, loader = build_train_loader(cfg, train_hf, mapping, pin_memory=device.type == "cuda")
     planned_steps = check_steps_per_epoch(cfg, loader)
@@ -998,6 +1187,26 @@ def run_training(cfg, train_hf, val_hf, mapping, device, resume=False, model=Non
         progress = initialize_from_checkpoint(cfg.init_checkpoint_path, model, optimizer, scheduler, scaler, cfg)
         print(f"Başlangıç checkpoint'i: {cfg.init_checkpoint_path} (epoch {progress['epoch']}, "
               f"best mIoU {progress['best_miou']:.4f}, LR {optimizer.param_groups[0]['lr']:.2e})")
+        if cfg.reset_selection_state:
+            # Eğitimden önce validation; RNG durumu korunur, böylece eğitim bayraksız koşuyla aynı kalır.
+            inherited = {"inherited_best_miou": progress["best_miou"], "inherited_best_epoch": progress["best_epoch"],
+                         "inherited_scheduler_best": float(scheduler.best),
+                         "inherited_scheduler_bad_epochs": int(scheduler.num_bad_epochs)}
+            rng_state = capture_rng_state(include_cuda=include_cuda_rng)
+            start = validate(model, val_hf, mapping, method, device, amp_dtype)
+            restore_rng_state(rng_state)
+            start_info = {"epoch": progress["epoch"], "mIoU": start.metrics["mIoU"],
+                          "mean_dice": start.metrics["mean_dice"], "pixel_accuracy": start.metrics["pixel_accuracy"],
+                          **inherited}
+            if cfg.site_metrics:
+                start_info.update(site_metrics(start.per_image_confusion, start.image_indices, val_sites, train_sites))
+            save_evaluation(start, cfg.output_path / "initial_validation")
+            with open(cfg.output_path / "initial_validation.json", "w", encoding="utf-8") as f:
+                json.dump(start_info, f, indent=2, ensure_ascii=False)
+            reset_selection_state(progress, scheduler, start.metrics["mIoU"])
+            print(f"Seçim durumu koşuya özel başlatıldı: başlangıç mIoU {start.metrics['mIoU']:.4f} "
+                  f"(devralınan best {inherited['inherited_best_miou']:.4f}) -> scheduler best "
+                  f"{scheduler.best:.4f}, koşu best'i bağımsız.")
 
     cfg.save_json(cfg.output_path / "config_used.json")
     if getattr(sampler, "kind", None) == "rfs":
@@ -1012,7 +1221,14 @@ def run_training(cfg, train_hf, val_hf, mapping, device, resume=False, model=Non
         epoch_start = time.time()
         print(f"\n{'=' * 18} Sanal epoch {epoch}/{cfg.max_epochs} {'=' * 18}")
 
+        vram = {}
+        if track_vram:
+            torch.cuda.reset_peak_memory_stats(device)
         train_metrics = train_one_epoch(model, loader, sampler, optimizer, scaler, cfg, device, epoch)
+        if track_vram:
+            vram["peak_train_vram_mb"] = torch.cuda.max_memory_allocated(device) / 1024 ** 2
+            vram["peak_train_reserved_mb"] = torch.cuda.max_memory_reserved(device) / 1024 ** 2
+            torch.cuda.reset_peak_memory_stats(device)
         progress["data_steps"] += train_metrics["epoch_steps"]
         progress["optimizer_steps"] += train_metrics["optimizer_updates"]
         progress["amp_skipped_steps"] += train_metrics["amp_skipped_steps"]
@@ -1031,6 +1247,11 @@ def run_training(cfg, train_hf, val_hf, mapping, device, resume=False, model=Non
         if val_loss_loader is not None:
             val_losses = compute_validation_loss(model, val_loss_loader, device, amp_dtype,
                                                  cfg.ce_weight, cfg.dice_weight)
+        if track_vram:
+            vram["peak_validation_vram_mb"] = torch.cuda.max_memory_allocated(device) / 1024 ** 2
+        sites = {}
+        if cfg.site_metrics:
+            sites = site_metrics(result.per_image_confusion, result.image_indices, val_sites, train_sites)
 
         scheduler.step(metrics["mIoU"])
         current_lr = optimizer.param_groups[0]["lr"]
@@ -1063,6 +1284,8 @@ def run_training(cfg, train_hf, val_hf, mapping, device, resume=False, model=Non
             "early_stopping_counter": patience_counter,
             "epoch_minutes": (time.time() - epoch_start) / 60.0,
             **aspp_diagnostics(model),   # yalnızca unet_aspp: projeksiyon ağırlık/bias L2 normları
+            **sites,                     # yalnızca site_metrics=True
+            **vram,                      # yalnızca track_peak_vram=True ve CUDA
         }
         history.append(row)
         pd.DataFrame(history).to_csv(cfg.history_file, index=False)
@@ -1075,6 +1298,8 @@ def run_training(cfg, train_hf, val_hf, mapping, device, resume=False, model=Non
             per_class_table(metrics, mapping.legacy_names).to_csv(
                 cfg.output_path / "best_per_class_metrics.csv", index=False)
         atomic_torch_save(state, cfg.latest_checkpoint_file)
+        if cfg.save_final_epoch_snapshot and epoch == cfg.max_epochs:
+            atomic_torch_save(state, cfg.checkpoint_path / f"epoch_{epoch:03d}_model.pth")
 
         print(f"Train loss:      {train_metrics['train_loss']:.4f}")
         if val_losses:
@@ -1088,6 +1313,13 @@ def run_training(cfg, train_hf, val_hf, mapping, device, resume=False, model=Non
               f"| toplam {row['data_steps']:,} veri / {row['optimizer_steps']:,} güncelleme "
               f"| AMP atlanan {row['amp_skipped_steps']} (toplam {row['total_amp_skipped_steps']})")
         print(f"Epoch dakika:    {row['epoch_minutes']:.2f} (validation {row['validation_minutes']:.2f})")
+        if sites:
+            print(f"Site mIoU:       görülen {sites['mIoU_seen_sites']:.4f} | görülmeyen "
+                  f"{sites['mIoU_unseen_sites']:.4f} | "
+                  + " | ".join(f"{k[5:]} {v:.4f}" for k, v in sites.items() if k.startswith("mIoU_site")))
+        if vram:
+            print(f"Tepe VRAM:       eğitim {vram['peak_train_vram_mb']:.0f} MB "
+                  f"(rezerve {vram['peak_train_reserved_mb']:.0f}) | validation {vram['peak_validation_vram_mb']:.0f} MB")
         if "aspp_project_weight_norm" in row:
             print(f"ASPP projeksiyon: ||W|| {row['aspp_project_weight_norm']:.4f} | ||b|| {row['aspp_project_bias_norm']:.4f}")
 

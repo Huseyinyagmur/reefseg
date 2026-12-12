@@ -122,6 +122,27 @@ def evaluate_method(model, hf_split, mapping, method, device, amp_dtype=torch.fl
 # Kaydetme / yükleme
 # ---------------------------------------------------------------------------
 
+def site_metrics(per_image_confusion, image_indices, val_sites, train_sites):
+    """Site bazlı mIoU ve görülen/görülmeyen site grupları (19. deney).
+
+    per_image_confusion[i], dataset indeksi image_indices[i] olan görüntüye aittir; val_sites
+    dataset indeks sırasıyla verilir. "Görülen" site: train split'inde de bulunan site.
+    mIoU, grubun toplam confusion matrisinden hesaplanır (görüntü ortalaması değil).
+    """
+    confusion = np.asarray(per_image_confusion)
+    sites = np.asarray(val_sites)[np.asarray(image_indices)]
+    if len(sites) != len(confusion):
+        raise ValueError(f"Site sayısı ({len(sites)}) confusion sayısıyla ({len(confusion)}) uyuşmuyor.")
+    seen = np.isin(sites, sorted(set(train_sites)))
+    out = {}
+    for site in sorted(set(sites.tolist()), key=lambda s: int(s[4:]) if s[4:].isdigit() else s):
+        out[f"mIoU_{site}"] = metrics_from_confusion(confusion[sites == site].sum(axis=0))["mIoU"]
+    for name, mask in (("seen_sites", seen), ("unseen_sites", ~seen)):
+        out[f"mIoU_{name}"] = metrics_from_confusion(confusion[mask].sum(axis=0))["mIoU"] if mask.any() else np.nan
+        out[f"images_{name}"] = int(mask.sum())
+    return out
+
+
 def result_paths(output_dir, method_name):
     output_dir = Path(output_dir)
     return output_dir / f"{method_name}_confusions.npz", output_dir / f"{method_name}_meta.json"
